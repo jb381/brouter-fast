@@ -1,0 +1,33 @@
+[workspace]
+
+[package]
+name = "brouter-fast"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Experimental high-performance Rust rewrite of the BRouter routing engine"
+repository = "https://github.com/jb381/brouter-fast"
+readme = "README.md"
+
+[dependencies]
+brouter-util = { git = "https://github.com/jb381/brouter-rust.git", rev = "570e25a0f5ece446bf9d4ed02902368c335c1987" }
+brouter-codec = { git = "https://github.com/jb381/brouter-rust.git", rev = "570e25a0f5ece446bf9d4ed02902368c335c1987" }
+brouter-expressions = { git = "https://github.com/jb381/brouter-rust.git", rev = "570e25a0f5ece446bf9d4ed02902368c335c1987" }
+brouter-mapaccess = { git = "https://github.com/jb381/brouter-rust.git", rev = "570e25a0f5ece446bf9d4ed02902368c335c1987" }
+brouter-core = { git = "https://github.com/jb381/brouter-rust.git", rev = "570e25a0f5ece446bf9d4ed02902368c335c1987" }
+
+crc32fast = "1.5"
+hashbrown = "0.17"
+rustc-hash = "2.1"
+parking_lot = "0.12"
+smallvec = "1.16"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

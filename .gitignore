@@ -1,0 +1,9 @@
+/target
+/segments
+/segments-full
+/indexes
+/bench_history.jsonl
+*.rd5
+*.bfidx
+*.bfidx.tmp
+.DS_Store
