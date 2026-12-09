@@ -11,7 +11,7 @@ use brouter_core::model::PrePath;
 use brouter_core::track::OsmTrack;
 use brouter_mapaccess::{MatchedWaypoint, NodePairSet};
 use brouter_util::RawCoord;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::index::{AltIndex, LegAlt};
@@ -29,7 +29,6 @@ use crate::search::scratch::{
 use crate::tile::{ADJ_FLAG_TARGET_PASS_THROUGH, ADJ_FLAG_TARGET_PURE_DEG2};
 
 const MEETING_LIMIT: usize = 32;
-const GREEDY_POLISH_POPS: usize = 256;
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Optional Stage-1 fast-lane way filter: outside `exempt_radius_m` of both `start` and `end`,
@@ -64,6 +63,9 @@ pub struct BidirConfig<'a> {
     /// When true, uses direct goal-directed priority `g + h_scale * d(v, goal)` and stops
     /// shortly after the first validated meeting (fast Stage-1 guide pass).
     pub greedy_guide: bool,
+    /// Stopping threshold permille (`1000` = exact `f_min + b_min > ub + slack`, `< 1000` e.g.
+    /// `965` stops Stage 1 once proven within 3.5% of the weighted-metric optimum).
+    pub stop_ratio_permille: u32,
     /// Optional known upper bound on total route cost (activates enqueue pruning from pop #1).
     pub initial_upper_bound: Option<i32>,
     /// Optional corridor tile set `(lon_idx, lat_idx)` restricting cross-tile expansion & loading.
@@ -77,6 +79,9 @@ pub struct BidirConfig<'a> {
     pub parallel_stage2: bool,
     /// Optional Tier-2 Coarse ALT landmark index for tighter road-network lower bounds.
     pub alt: Option<&'a AltIndex>,
+    /// Optional Tier-3 MLD per-tile road-network potentials `(tx, ty) -> 0.42*(bwd - fwd)`
+    /// for corridor-preloaded Stage-2 search.
+    pub mld_tile_potentials: Option<&'a FxHashMap<(i32, i32), i32>>,
 }
 
 impl<'a> BidirConfig<'a> {
@@ -85,6 +90,7 @@ impl<'a> BidirConfig<'a> {
         Self {
             h_scale,
             greedy_guide: false,
+            stop_ratio_permille: 1_000,
             initial_upper_bound: None,
             allowed_tiles: None,
             fast_lane: FastLane {
@@ -95,6 +101,7 @@ impl<'a> BidirConfig<'a> {
             corridor_preloaded: false,
             parallel_stage2: false,
             alt: None,
+            mld_tile_potentials: None,
         }
     }
 }
@@ -421,6 +428,7 @@ trait Model: Copy + Sync {
         start: &MatchedWaypoint,
         end: &MatchedWaypoint,
         h_scale: f64,
+        node_limit: Option<usize>,
         profile: &CompiledFastProfile,
         ref_track: Option<&OsmTrack>,
         ctx: &mut SearchContext,
@@ -493,6 +501,7 @@ impl Model for Std {
         start: &MatchedWaypoint,
         end: &MatchedWaypoint,
         h_scale: f64,
+        node_limit: Option<usize>,
         profile: &CompiledFastProfile,
         ref_track: Option<&OsmTrack>,
         ctx: &mut SearchContext,
@@ -504,8 +513,8 @@ impl Model for Std {
         clock: Option<&Clock>,
     ) -> Result<AstarOutcome> {
         run_astar_std(
-            start, end, h_scale, false, None, ref_track, None, ctx, graph, profile, scratch, eval,
-            pairs, cancel, clock,
+            start, end, h_scale, false, None, ref_track, node_limit, ctx, graph, profile, scratch,
+            eval, pairs, cancel, clock,
         )
     }
 }
@@ -571,12 +580,13 @@ impl Model for &FastKinematicParams {
     }
 
     fn meeting_slack(self, _: &SearchContext, _: &CompiledFastProfile) -> i64 {
-        // Allow for speed recovery and the angular decay over a few junctions.
+        // Allow for speed recovery, kinematic forward/reverse asymmetry, and angular decay.
         let energy_cost = self.half_weight * self.inner.vmax.powi(2) * self.inv_cost0;
         let turn_time = 40.0 + 4.0 * self.inner.turn_angle_decay_time;
+        let floor = if self.no_cost { 3_000.0 } else { 100.0 };
         (energy_cost + turn_time * self.pw_over_cost0)
             .ceil()
-            .clamp(100.0, 10_000.0) as i64
+            .clamp(floor, 10_000.0) as i64
     }
 
     fn fallback(
@@ -584,6 +594,7 @@ impl Model for &FastKinematicParams {
         start: &MatchedWaypoint,
         end: &MatchedWaypoint,
         h_scale: f64,
+        node_limit: Option<usize>,
         profile: &CompiledFastProfile,
         ref_track: Option<&OsmTrack>,
         ctx: &mut SearchContext,
@@ -595,8 +606,8 @@ impl Model for &FastKinematicParams {
         clock: Option<&Clock>,
     ) -> Result<AstarOutcome> {
         run_astar_kin(
-            start, end, h_scale, false, None, ref_track, None, self, ctx, graph, profile, scratch,
-            eval, pairs, cancel, clock,
+            start, end, h_scale, false, None, ref_track, node_limit, self, ctx, graph, profile,
+            scratch, eval, pairs, cancel, clock,
         )
     }
 }
@@ -641,6 +652,17 @@ fn load_endpoint(
 }
 
 #[derive(Clone, Copy)]
+struct TilePot {
+    x0: i32,
+    y0: i32,
+    v00: f32,
+    v10: f32,
+    v01: f32,
+    v11: f32,
+    valid: bool,
+}
+
+#[derive(Clone, Copy)]
 struct Potentials<'a> {
     start_lon: i32,
     start_lat: i32,
@@ -655,6 +677,7 @@ struct Potentials<'a> {
     lb_scale: f32,
     greedy: bool,
     alt: Option<(&'a AltIndex, LegAlt)>,
+    tile_pots: Option<&'a [TilePot]>,
 }
 
 impl<'a> Potentials<'a> {
@@ -663,6 +686,7 @@ impl<'a> Potentials<'a> {
         end: RawCoord,
         scale: f64,
         greedy: bool,
+        stop_ratio_permille: u32,
         alt: Option<(&'a AltIndex, LegAlt)>,
     ) -> Self {
         fn calc_kx_ky(ilat: i32) -> [f64; 2] {
@@ -697,11 +721,15 @@ impl<'a> Potentials<'a> {
             scale: scale as f32,
             lb_scale: if greedy {
                 0.999
+            } else if stop_ratio_permille < 1_000 {
+                // Stage-1 guide pass: tighten upper-bound pruning to match the Stage-1 scale.
+                ((scale * 0.90).max(scale.min(1.12)) * 0.999) as f32
             } else {
                 (scale.min(1.12) * 0.999) as f32
             },
             greedy,
             alt,
+            tile_pots: None,
         }
     }
 
@@ -715,15 +743,21 @@ impl<'a> Potentials<'a> {
     }
 
     #[inline]
-    fn key(self, cost: i32, coord: RawCoord, backward: bool) -> i32 {
-        self.key_and_bound(cost, coord, backward).0
+    fn key(self, cost: i32, tile_slot: usize, coord: RawCoord, backward: bool) -> i32 {
+        self.key_and_bound(cost, tile_slot, coord, backward).0
     }
 
     /// Returns `(heap_key, lower_bound_total_cost)` with zero `LazyLock`/div, `f32::sqrt`,
-    /// and optional Tier-2 Coarse ALT landmark lower-bound tightening.
+    /// optional Tier-2 Coarse ALT lower bounds, and optional Tier-3 MLD tile potentials.
     #[inline(always)]
-    fn key_and_bound(self, cost: i32, coord: RawCoord, backward: bool) -> (i32, i64) {
-        if self.scale == 0.0 && self.alt.is_none() {
+    fn key_and_bound(
+        self,
+        cost: i32,
+        tile_slot: usize,
+        coord: RawCoord,
+        backward: bool,
+    ) -> (i32, i64) {
+        if self.scale == 0.0 && self.alt.is_none() && self.tile_pots.is_none() {
             return (cost, i64::from(cost));
         }
         if self.greedy {
@@ -757,10 +791,22 @@ impl<'a> Potentials<'a> {
             ),
             None => (0.0, 0.0),
         };
-        let to_end = (self.scale * d_end).max(alt_end);
-        let to_start = (self.scale * d_start).max(alt_start);
-        // Keep the range symmetric so negation is exact even for a saturated potential.
-        let forward = ((0.5 * (to_end - to_start)).round() as i32).max(-i32::MAX);
+        let forward = if let Some(pots) = self.tile_pots
+            && let Some(tp) = pots.get(tile_slot)
+            && tp.valid
+        {
+            const INV_TILE_SIZE: f32 = 1.0 / (1_000_000.0 / 32.0);
+            let fx = ((coord.ilon - tp.x0) as f32 * INV_TILE_SIZE).clamp(0.0, 1.0);
+            let fy = ((coord.ilat - tp.y0) as f32 * INV_TILE_SIZE).clamp(0.0, 1.0);
+            let v0 = tp.v00 + fx * (tp.v10 - tp.v00);
+            let v1 = tp.v01 + fx * (tp.v11 - tp.v01);
+            ((v0 + fy * (v1 - v0)).round() as i32).max(-i32::MAX)
+        } else {
+            let to_end = (self.scale * d_end).max(alt_end);
+            let to_start = (self.scale * d_start).max(alt_start);
+            // Keep the range symmetric so negation is exact even for a saturated potential.
+            ((0.5 * (to_end - to_start)).round() as i32).max(-i32::MAX)
+        };
         let key = cost.saturating_add(if backward { -forward } else { forward });
         let rem_lb = if backward {
             (self.lb_scale * d_start).max(alt_start)
@@ -857,6 +903,22 @@ fn push_label<M: Model>(scratch: &mut SearchScratch, label: M::Label, key: Optio
     idx
 }
 
+#[inline(always)]
+fn push_closed_chain_label<M: Model>(scratch: &mut SearchScratch, label: M::Label) -> u32 {
+    let labels = M::labels_mut(scratch);
+    let idx = labels.len() as u32;
+    let dir_arc = label.step().dir_arc;
+    let fast_dom = label.fast_dom_key();
+    labels.push(label);
+    scratch.label_dir_arc.push(dir_arc);
+    scratch.label_fast_dom.push(fast_dom);
+    let arc = dir_arc as usize;
+    scratch.next_holder.push(scratch.link_head(arc));
+    scratch.set_link_head(arc, idx);
+    scratch.mark_closed(arc);
+    idx
+}
+
 /// Cache-friendly dominance check: reads 4-byte `label_fast_dom` first (16× denser than 64-byte
 /// labels), touching `std_labels` only when an existing open label carries elevation hysteresis.
 #[inline(always)]
@@ -891,6 +953,7 @@ struct Search<'a, M> {
     inverse: bool,
     start_direction_valid: bool,
     greedy: bool,
+    stop_ratio_permille: u32,
     initial_upper_bound: Option<i32>,
     allowed_tiles: Option<&'a FxHashSet<(i32, i32)>>,
     corridor_preloaded: bool,
@@ -963,9 +1026,12 @@ impl<M: Model> Search<'_, M> {
                 }
             }
             if let Some(label) = best {
-                let key = self
-                    .potentials
-                    .key(label.step().cost, graph.node(dst).coord, backward);
+                let key = self.potentials.key(
+                    label.step().cost,
+                    dst.tile_slot(),
+                    graph.node(dst).coord,
+                    backward,
+                );
                 push_label::<M>(scratch, label, Some(key));
             }
         }
@@ -1328,7 +1394,7 @@ impl<M: Model> Search<'_, M> {
         filter_fast_lane: bool,
         prune_limit: Option<i64>,
         scratch: &mut SearchScratch,
-        other: &SearchScratch,
+        other: &mut SearchScratch,
         env: Transition<'_>,
         ctx: &mut SearchContext,
         eval: &mut EvalScratch,
@@ -1380,7 +1446,7 @@ impl<M: Model> Search<'_, M> {
             }
             if has_step {
                 cur_label.set_parent(cur_parent);
-                cur_parent = push_label::<M>(scratch, cur_label, None);
+                cur_parent = push_closed_chain_label::<M>(scratch, cur_label);
             }
             next_label.set_parent(cur_parent);
             cur_label = next_label;
@@ -1414,9 +1480,12 @@ impl<M: Model> Search<'_, M> {
         }
 
         let target_coord = src_ov.raw.nodes[cur_label.step().target.local_idx()].coord;
-        let (key, lb) =
-            self.potentials
-                .key_and_bound(cur_label.step().cost, target_coord, backward);
+        let (key, lb) = self.potentials.key_and_bound(
+            cur_label.step().cost,
+            cur_label.step().target.tile_slot(),
+            target_coord,
+            backward,
+        );
         if let Some(limit) = prune_limit
             && lb > limit
         {
@@ -1424,7 +1493,35 @@ impl<M: Model> Search<'_, M> {
         }
 
         if !is_dominated::<M>(scratch, cur_label, cur_dir) {
-            push_label::<M>(scratch, cur_label, Some(key));
+            let idx = push_label::<M>(scratch, cur_label, Some(key));
+            let mut opposite = other.link_head(cur_dir ^ 1);
+            while opposite != NO_HOLDER {
+                let matched = M::labels(other)[opposite as usize];
+                if backward {
+                    self.consider(
+                        opposite,
+                        matched,
+                        cur_label.parent(),
+                        M::labels(scratch),
+                        &mut other.pre_paths,
+                        env,
+                        ctx,
+                        eval,
+                    );
+                } else {
+                    self.consider(
+                        idx,
+                        cur_label,
+                        matched.parent(),
+                        M::labels(other),
+                        &mut scratch.pre_paths,
+                        env,
+                        ctx,
+                        eval,
+                    );
+                }
+                opposite = other.next_holder[opposite as usize];
+            }
         }
     }
 
@@ -1575,9 +1672,12 @@ impl<M: Model> Search<'_, M> {
             return;
         }
 
-        let (key, lb) = self
-            .potentials
-            .key_and_bound(best.step().cost, target_coord, backward);
+        let (key, lb) = self.potentials.key_and_bound(
+            best.step().cost,
+            best.step().target.tile_slot(),
+            target_coord,
+            backward,
+        );
         if let Some(limit) = prune_limit
             && lb > limit
         {
@@ -1585,7 +1685,38 @@ impl<M: Model> Search<'_, M> {
         }
 
         if !is_dominated::<M>(scratch, best, dir) {
-            push_label::<M>(scratch, best, Some(key));
+            let idx = push_label::<M>(scratch, best, Some(key));
+            // Check edge meetings immediately at relaxation time (against both open and closed
+            // opposite labels) so heavy meeting edges (e.g. long MTB tracks / bridges / ferries)
+            // are never double-counted in `f_min + b_min` before popping.
+            let mut opposite = other.link_head(dir ^ 1);
+            while opposite != NO_HOLDER {
+                let matched = M::labels(other)[opposite as usize];
+                if backward {
+                    self.consider(
+                        opposite,
+                        matched,
+                        best.parent(),
+                        M::labels(scratch),
+                        &mut other.pre_paths,
+                        env,
+                        ctx,
+                        eval,
+                    );
+                } else {
+                    self.consider(
+                        idx,
+                        best,
+                        matched.parent(),
+                        M::labels(other),
+                        &mut scratch.pre_paths,
+                        env,
+                        ctx,
+                        eval,
+                    );
+                }
+                opposite = other.next_holder[opposite as usize];
+            }
         }
     }
 
@@ -1724,6 +1855,7 @@ fn run<M: Model>(
             start_wp,
             end_wp,
             h_scale,
+            None,
             profile,
             ref_track,
             ctx,
@@ -1761,7 +1893,60 @@ fn run<M: Model>(
             let alt_lb = f64::from(a.lb_to_end(&leg, start).max(a.lb_from_start(&leg, end)));
             (alt_lb > 1.08 * h_scale * airdist_m).then_some((a, leg))
         });
-    let potentials = Potentials::new(start, end, h_scale, cfg.greedy_guide, alt_leg);
+    let stop_ratio_permille = cfg.stop_ratio_permille.clamp(800, 1_000);
+    let mut potentials = Potentials::new(
+        start,
+        end,
+        h_scale,
+        cfg.greedy_guide,
+        stop_ratio_permille,
+        alt_leg,
+    );
+    let tile_pots_vec: Vec<TilePot> = if cfg.corridor_preloaded
+        && !cfg.greedy_guide
+        && let Some(map) = cfg.mld_tile_potentials
+    {
+        const TILE_SIZE: i32 = 1_000_000 / 32;
+        graph
+            .tiles
+            .iter()
+            .map(|t| {
+                let raw = &t.overlay.raw;
+                let (tx, ty) = (raw.lon_idx, raw.lat_idx);
+                if let (Some(&v00), Some(&v10), Some(&v01), Some(&v11)) = (
+                    map.get(&(tx, ty)),
+                    map.get(&(tx + 1, ty)),
+                    map.get(&(tx, ty + 1)),
+                    map.get(&(tx + 1, ty + 1)),
+                ) {
+                    TilePot {
+                        x0: tx * TILE_SIZE,
+                        y0: ty * TILE_SIZE,
+                        v00: v00 as f32,
+                        v10: v10 as f32,
+                        v01: v01 as f32,
+                        v11: v11 as f32,
+                        valid: true,
+                    }
+                } else {
+                    TilePot {
+                        x0: 0,
+                        y0: 0,
+                        v00: 0.0,
+                        v10: 0.0,
+                        v01: 0.0,
+                        v11: 0.0,
+                        valid: false,
+                    }
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !tile_pots_vec.is_empty() {
+        potentials.tile_pots = Some(&tile_pots_vec);
+    }
     let (exempt_dlon, exempt_dlat) = if cfg.fast_lane.is_active() {
         let r = cfg.fast_lane.exempt_radius_m.max(0.0);
         (
@@ -1780,6 +1965,7 @@ fn run<M: Model>(
         inverse: ctx.inverse_direction,
         start_direction_valid: ctx.start_direction_valid,
         greedy: cfg.greedy_guide,
+        stop_ratio_permille,
         initial_upper_bound: cfg.initial_upper_bound,
         allowed_tiles: cfg.allowed_tiles,
         corridor_preloaded: cfg.corridor_preloaded,
@@ -1826,8 +2012,41 @@ fn run<M: Model>(
                 && !cfg.fast_lane.is_active() =>
         {
             // Backward costs and access checks can depend on the arrival direction and way.
-            // Retain a forward-only recovery path when no stitched guide can be validated.
+            // First verify the destination isn't a <500-node island (which would otherwise cause
+            // forward-only fallback from the main network to expand across the entire map).
             let timeout = ctx.config.timeout_ms;
+            deadline.check(cancel, timeout)?;
+            if island_pairs.freeze_count() < 5 {
+                ctx.inverse_direction = !search.inverse;
+                ctx.config.timeout_ms =
+                    timeout.map(|limit| limit.saturating_sub(deadline.elapsed_ms()));
+                let inv_check = model.fallback(
+                    end_wp,
+                    start_wp,
+                    0.0,
+                    Some(MAX_NODES_ISLAND_CHECK),
+                    profile,
+                    None,
+                    ctx,
+                    graph,
+                    forward,
+                    eval,
+                    island_pairs,
+                    cancel,
+                    clock,
+                );
+                ctx.inverse_direction = search.inverse;
+                ctx.config.timeout_ms = timeout;
+                match inv_check {
+                    Ok(AstarOutcome::Island) => return Ok(AstarOutcome::Island),
+                    Err(RoutingError::Timeout(_)) => {
+                        return Err(RoutingError::Timeout(timeout.unwrap_or(0)));
+                    }
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+            }
+            // Retain a forward-only recovery path when no stitched guide can be validated.
             deadline.check(cancel, timeout)?;
             ctx.config.timeout_ms =
                 timeout.map(|limit| limit.saturating_sub(deadline.elapsed_ms()));
@@ -1835,6 +2054,7 @@ fn run<M: Model>(
                 start_wp,
                 end_wp,
                 h_scale,
+                None,
                 profile,
                 ref_track,
                 ctx,
@@ -1857,6 +2077,63 @@ fn run<M: Model>(
     }
 }
 
+/// Records all closed non-destination arcs of an exhausted `< MAX_NODES_ISLAND_CHECK` island
+/// frontier into `island_pairs`, plus the endpoint edge and any tile-local dead-end spurs that
+/// 2-core pruning skipped during search, so the entire island is blacklisted in one freeze cycle.
+#[cold]
+fn record_exhausted_island_pairs<M: Model>(
+    graph: &QueryGraph<'_>,
+    exhausted: &SearchScratch,
+    endpoint: Endpoint,
+    island_pairs: &mut NodePairSet,
+) {
+    let mut queue: Vec<PackNode> = Vec::with_capacity(64);
+    let mut seen: rustc_hash::FxHashSet<PackNode> = rustc_hash::FxHashSet::default();
+    let e0 = endpoint.nodes[0];
+    let e1 = endpoint.nodes[1];
+    island_pairs.add_temp_pair(
+        graph.node(e0).coord.pack_id(),
+        graph.node(e1).coord.pack_id(),
+    );
+    for n in [e0, e1] {
+        if seen.insert(n) {
+            queue.push(n);
+        }
+    }
+    for label in M::labels(exhausted) {
+        let step = label.step();
+        if exhausted.is_closed(step.dir_arc as usize) && !label.entered_destination() {
+            island_pairs.add_temp_pair(
+                graph.node(step.source).coord.pack_id(),
+                graph.node(step.target).coord.pack_id(),
+            );
+            for n in [step.source, step.target] {
+                if seen.insert(n) {
+                    queue.push(n);
+                }
+            }
+        }
+    }
+    // Sweep pruned tile-local degree-1 leaf spurs directly attached to already-closed island nodes
+    // (never traverse through unclosed nodes/gates so we never blacklist adjacent routable roads).
+    let closed_nodes = queue.len();
+    for &u in &queue[..closed_nodes] {
+        let slot = u.tile_slot();
+        if slot >= graph.tiles.len() {
+            continue;
+        }
+        let ov = &graph.tiles[slot].overlay;
+        let u_id = ov.raw.nodes[u.local_idx()].coord.pack_id();
+        for &entry in ov.internal_adj(u.local_idx()) {
+            let t_local = entry.target_local as usize;
+            if ov.node_deg(t_local) <= 1 && !ov.node_has_ext_links(t_local) {
+                let v_id = ov.raw.nodes[t_local].coord.pack_id();
+                island_pairs.add_temp_pair(u_id, v_id);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_frontiers<M: Model>(
     search: &mut Search<'_, M>,
@@ -1873,7 +2150,9 @@ fn run_frontiers<M: Model>(
     let mut reverse = false;
     let slack = search.model.meeting_slack(ctx, search.profile);
     let mut had_meeting = false;
-    let mut greedy_post_pops = 0usize;
+    let mut meet_visits: usize = 0;
+    let mut polish_pops: usize = 0;
+    let mut total_polish_pops: usize = 0;
     forward.reset_pass(graph.total_dir_arcs());
     backward.reset_pass(graph.total_dir_arcs());
     search.seed(false, graph, forward, ctx, eval);
@@ -1888,30 +2167,62 @@ fn run_frontiers<M: Model>(
         let b_key = backward.heap.peek_f_cost();
 
         if search.greedy {
-            if !search.meetings.is_empty()
-                && (search.best.is_none() || greedy_post_pops >= GREEDY_POLISH_POPS)
-            {
-                had_meeting = true;
-                search.validate(forward, backward, graph, ctx, eval, total_visits);
-            }
-            if search.best.is_some() {
-                if greedy_post_pops >= GREEDY_POLISH_POPS {
+            if search.best.is_none() {
+                if !search.meetings.is_empty() {
+                    had_meeting = true;
+                    search.validate(forward, backward, graph, ctx, eval, total_visits);
+                    if search.best.is_some() {
+                        meet_visits = total_visits.max(1);
+                    }
+                }
+            } else {
+                let ub = search.best.unwrap().1;
+                let polish_budget = (meet_visits * 2 / 3).clamp(2_048, 40_000);
+                let max_total_polish = (meet_visits * 2).clamp(8_192, 90_000);
+                let should_validate = polish_pops >= polish_budget
+                    || total_polish_pops >= max_total_polish
+                    || search.meetings.first().is_some_and(|m| {
+                        i64::from(m.estimate) + 64 < i64::from(ub)
+                            && (i64::from(m.estimate) + 256
+                                < i64::from(search.best_validated_estimate)
+                                || total_visits.saturating_sub(search.last_validate_visits) >= 2048)
+                    });
+                if should_validate && !search.meetings.is_empty() {
+                    had_meeting = true;
+                    search.validate(forward, backward, graph, ctx, eval, total_visits);
+                    let new_ub = search.best.unwrap().1;
+                    if i64::from(new_ub) * 200 < i64::from(ub) * 199 {
+                        // Meaningful (>0.5%) route improvement found (e.g. parallel valley/motorway):
+                        // reset polish window so the better corridor can refine cleanly.
+                        polish_pops = 0;
+                    }
+                }
+                if polish_pops >= polish_budget || total_polish_pops >= max_total_polish {
                     if !search.meetings.is_empty() {
                         search.validate(forward, backward, graph, ctx, eval, total_visits);
                     }
                     break;
                 }
-                greedy_post_pops += 1;
+                polish_pops += 1;
+                total_polish_pops += 1;
             }
         } else {
             let lower_bound = match (f_key, b_key) {
                 (Some(f), Some(b)) => i64::from(f) + i64::from(b),
                 _ => i64::MAX,
             };
+            let stop_ratio = search.stop_ratio_permille;
+            let stop_threshold = |ub: i32| {
+                if stop_ratio < 1_000 {
+                    i64::from(ub) * i64::from(stop_ratio) / 1_000
+                } else {
+                    i64::from(ub) + slack
+                }
+            };
 
             let should_validate = match search.effective_upper_bound() {
                 Some(ub) => {
-                    lower_bound > i64::from(ub) + slack
+                    lower_bound > stop_threshold(ub)
                         || search.meetings.first().is_some_and(|m| {
                             i64::from(m.estimate) + 64 < i64::from(ub)
                                 && (i64::from(m.estimate) + 256
@@ -1926,7 +2237,7 @@ fn run_frontiers<M: Model>(
                 had_meeting |= !search.meetings.is_empty();
                 search.validate(forward, backward, graph, ctx, eval, total_visits);
                 if let Some(ub) = search.effective_upper_bound()
-                    && lower_bound > i64::from(ub) + slack
+                    && lower_bound > stop_threshold(ub)
                 {
                     break;
                 }
@@ -1956,15 +2267,12 @@ fn run_frontiers<M: Model>(
                 } else {
                     &*backward
                 };
-                for label in M::labels(exhausted) {
-                    let step = label.step();
-                    if exhausted.is_closed(step.dir_arc as usize) && !label.entered_destination() {
-                        island_pairs.add_temp_pair(
-                            graph.node(step.source).coord.pack_id(),
-                            graph.node(step.target).coord.pack_id(),
-                        );
-                    }
-                }
+                record_exhausted_island_pairs::<M>(
+                    graph,
+                    exhausted,
+                    search.endpoints[exhausted_side],
+                    island_pairs,
+                );
                 return Ok(AstarOutcome::Island);
             }
             break;
@@ -2115,6 +2423,7 @@ impl<M: Model> WaveSpec<'_, M> {
                         backward,
                         prune_limit,
                         scratch,
+                        closed_out,
                         env,
                         ctx,
                         eval,
@@ -2238,6 +2547,7 @@ impl<M: Model> WaveSpec<'_, M> {
         backward: bool,
         prune_limit: Option<i64>,
         scratch: &mut SearchScratch,
+        closed_out: &mut Vec<u32>,
         env: Transition<'_>,
         ctx: &mut SearchContext,
         eval: &mut EvalScratch,
@@ -2281,7 +2591,8 @@ impl<M: Model> WaveSpec<'_, M> {
             }
             if has_step {
                 cur_label.set_parent(cur_parent);
-                cur_parent = push_label::<M>(scratch, cur_label, None);
+                cur_parent = push_closed_chain_label::<M>(scratch, cur_label);
+                closed_out.push(cur_dir as u32);
             }
             next_label.set_parent(cur_parent);
             cur_label = next_label;
@@ -2315,9 +2626,12 @@ impl<M: Model> WaveSpec<'_, M> {
         }
 
         let target_coord = src_ov.raw.nodes[cur_label.step().target.local_idx()].coord;
-        let (key, lb) =
-            self.potentials
-                .key_and_bound(cur_label.step().cost, target_coord, backward);
+        let (key, lb) = self.potentials.key_and_bound(
+            cur_label.step().cost,
+            cur_label.step().target.tile_slot(),
+            target_coord,
+            backward,
+        );
         if let Some(limit) = prune_limit
             && lb > limit
         {
@@ -2325,6 +2639,7 @@ impl<M: Model> WaveSpec<'_, M> {
         }
         if !is_dominated::<M>(scratch, cur_label, cur_dir) {
             push_label::<M>(scratch, cur_label, Some(key));
+            closed_out.push(cur_dir as u32);
         }
     }
 
@@ -2368,7 +2683,12 @@ impl<M: Model> WaveSpec<'_, M> {
                 terminals_out.push((dir, best));
                 return;
             }
-            let (key, lb) = self.potentials.key_and_bound(cost, target_coord, backward);
+            let (key, lb) = self.potentials.key_and_bound(
+                cost,
+                best.step().target.tile_slot(),
+                target_coord,
+                backward,
+            );
             if let Some(limit) = prune_limit
                 && lb > limit
             {
@@ -2410,9 +2730,12 @@ impl<M: Model> WaveSpec<'_, M> {
                 terminals_out.push((dir, best));
                 continue;
             }
-            let (key, lb) = self
-                .potentials
-                .key_and_bound(best.step().cost, target_coord, backward);
+            let (key, lb) = self.potentials.key_and_bound(
+                best.step().cost,
+                best.step().target.tile_slot(),
+                target_coord,
+                backward,
+            );
             if let Some(limit) = prune_limit
                 && lb > limit
             {
@@ -2541,15 +2864,12 @@ fn run_frontiers_parallel<M: Model>(
                 } else {
                     &*backward
                 };
-                for label in M::labels(exhausted) {
-                    let step = label.step();
-                    if exhausted.is_closed(step.dir_arc as usize) && !label.entered_destination() {
-                        island_pairs.add_temp_pair(
-                            graph.node(step.source).coord.pack_id(),
-                            graph.node(step.target).coord.pack_id(),
-                        );
-                    }
-                }
+                record_exhausted_island_pairs::<M>(
+                    graph,
+                    exhausted,
+                    search.endpoints[exhausted_side],
+                    island_pairs,
+                );
                 return Ok(AstarOutcome::Island);
             }
             break;
@@ -2633,55 +2953,51 @@ fn run_frontiers_parallel<M: Model>(
             }
         }
 
-        // Exact meeting detection across all newly closed arcs from both waves.
+        // Exact meeting detection across all newly closed/relaxed arcs against open+closed opposite holders.
         for &d in &f_closed {
             let dir = d as usize;
-            if backward.is_closed(dir ^ 1) {
-                let mut bh = backward.link_head(dir ^ 1);
-                while bh != NO_HOLDER {
-                    let matched = M::labels(backward)[bh as usize];
-                    let mut fh = forward.link_head(dir);
-                    while fh != NO_HOLDER {
-                        let current = M::labels(forward)[fh as usize];
-                        search.consider(
-                            fh,
-                            current,
-                            matched.parent(),
-                            M::labels(backward),
-                            &mut forward.pre_paths,
-                            env,
-                            ctx,
-                            eval,
-                        );
-                        fh = forward.next_holder[fh as usize];
-                    }
-                    bh = backward.next_holder[bh as usize];
+            let mut bh = backward.link_head(dir ^ 1);
+            while bh != NO_HOLDER {
+                let matched = M::labels(backward)[bh as usize];
+                let mut fh = forward.link_head(dir);
+                while fh != NO_HOLDER {
+                    let current = M::labels(forward)[fh as usize];
+                    search.consider(
+                        fh,
+                        current,
+                        matched.parent(),
+                        M::labels(backward),
+                        &mut forward.pre_paths,
+                        env,
+                        ctx,
+                        eval,
+                    );
+                    fh = forward.next_holder[fh as usize];
                 }
+                bh = backward.next_holder[bh as usize];
             }
         }
         for &d in &b_closed {
             let dir = d as usize;
-            if forward.is_closed(dir ^ 1) {
-                let mut fh = forward.link_head(dir ^ 1);
-                while fh != NO_HOLDER {
-                    let matched = M::labels(forward)[fh as usize];
-                    let mut bh = backward.link_head(dir);
-                    while bh != NO_HOLDER {
-                        let current = M::labels(backward)[bh as usize];
-                        search.consider(
-                            fh,
-                            matched,
-                            current.parent(),
-                            M::labels(backward),
-                            &mut forward.pre_paths,
-                            env,
-                            ctx,
-                            eval,
-                        );
-                        bh = backward.next_holder[bh as usize];
-                    }
-                    fh = forward.next_holder[fh as usize];
+            let mut fh = forward.link_head(dir ^ 1);
+            while fh != NO_HOLDER {
+                let matched = M::labels(forward)[fh as usize];
+                let mut bh = backward.link_head(dir);
+                while bh != NO_HOLDER {
+                    let current = M::labels(backward)[bh as usize];
+                    search.consider(
+                        fh,
+                        matched,
+                        current.parent(),
+                        M::labels(backward),
+                        &mut forward.pre_paths,
+                        env,
+                        ctx,
+                        eval,
+                    );
+                    bh = backward.next_holder[bh as usize];
                 }
+                fh = forward.next_holder[fh as usize];
             }
         }
     }

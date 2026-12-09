@@ -49,6 +49,7 @@ pub struct CompiledFastProfile {
     crossing_class_key: Option<u16>,
     crossing_classes: Vec<u8>,
     min_cf: f64,
+    typical_road_cf: f64,
 }
 
 impl CompiledFastProfile {
@@ -73,7 +74,7 @@ impl CompiledFastProfile {
         });
         let model = PathModel::from_profile(&profile);
         let min_cf = certify_profile_cost_factor(&profile.way, &profile.node, model.is_kinematic());
-        Self {
+        let mut compiled = Self {
             profile_id: NEXT_FAST_PROFILE_ID.fetch_add(1, Ordering::Relaxed),
             profile,
             way,
@@ -83,7 +84,50 @@ impl CompiledFastProfile {
             crossing_class_key,
             crossing_classes,
             min_cf,
+            typical_road_cf: 1.0,
+        };
+        compiled.typical_road_cf = compiled.probe_typical_road_cf();
+        compiled
+    }
+
+    fn probe_typical_road_cf(&self) -> f64 {
+        let lookups = &self.profile.lookups.way;
+        let Some(hw_key) = lookups.name_idx("highway") else {
+            return 1.0;
+        };
+        let Ok(hw_key_u16) = u16::try_from(hw_key) else {
+            return 1.0;
+        };
+        let mut scratch = self.new_scratch();
+        let mut foreign = Vec::new();
+        let mut min_cf = f64::INFINITY;
+        for name in ["secondary", "tertiary", "unclassified", "residential"] {
+            if let Some(val_idx) = lookups.value_idx(hw_key, name) {
+                let pairs = [TagPair {
+                    key: hw_key_u16,
+                    val: val_idx as i32,
+                }];
+                let bi = self.evaluate_way_tags(&mut scratch, &pairs, &mut foreign);
+                if bi.access_type == AccessType::Normal
+                    && bi.fwd.cost_factor.is_finite()
+                    && bi.fwd.cost_factor >= 0.5
+                    && bi.fwd.cost_factor < 100.0
+                {
+                    min_cf = min_cf.min(f64::from(bi.fwd.cost_factor));
+                }
+            }
         }
+        if min_cf.is_finite() {
+            min_cf.clamp(1.0, 5.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Typical minimum cost factor on standard paved roads (`secondary`/`tertiary`/`unclassified`/`residential`),
+    /// probed once at profile compile time for Stage-1 heuristic calibration.
+    pub fn typical_road_cf(&self) -> f64 {
+        self.typical_road_cf
     }
 
     pub fn source_profile(&self) -> &Arc<CompiledProfile> {

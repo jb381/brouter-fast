@@ -505,9 +505,7 @@ impl FastRoutingEngine {
             // Bounded inverse island connectivity check (MAX_NODES_ISLAND_CHECK = 500).
             // Skip in Fast bidirectional mode because bidirectional search simultaneously
             // expands from both endpoints and already detects <500-node islands natively.
-            let use_bidir_fast = self.policy == SearchPolicy::Fast
-                && cfg.pass2_coefficient >= 0.0
-                && !matches!(self.model, PathModel::KinematicNoCost(_));
+            let use_bidir_fast = self.policy == SearchPolicy::Fast && cfg.pass2_coefficient >= 0.0;
             if !use_bidir_fast {
                 let mut island_hit = false;
                 ctx.inverse_direction = !cfg.inverse_routing;
@@ -839,12 +837,20 @@ impl FastRoutingEngine {
                     (start_wp.node1, start_wp.node2, end_wp.node1, end_wp.node2)
             {
                 let t_mld = telemetry.is_some().then(std::time::Instant::now);
-                let mld_res = mld.query_corridor_for_model(
+                let mld_slope = if self.fkm.is_some() {
+                    if is_kin_nocost { 0.96 } else { 1.04 }
+                } else if certified_min_cf > 0.0 {
+                    1.18
+                } else {
+                    (self.profile.typical_road_cf() * 1.05).clamp(1.20, 1.80)
+                };
+                let mld_res = mld.query_corridor_configured(
                     [sn1, sn2],
                     [en1, en2],
                     &ctx.active_nogos,
                     ctx.inverse_direction,
                     self.fkm.is_some(),
+                    mld_slope,
                 );
                 if let (Some(t0), Some(tel)) = (t_mld, telemetry.as_deref_mut()) {
                     tel.s1_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -889,6 +895,12 @@ impl FastRoutingEngine {
                             .max(a.lb_from_start(&leg, end_cp));
                         (lb > 0).then_some(lb)
                     });
+                // Certified narrow-first MLD fast path: when ALT supplies a certified lower bound
+                // close to the #1 MLD scalar cost and Phase 2 widened the corridor significantly,
+                // try the tight primary corridor first; if its verified cost is within 0.5% of the
+                // certified lower bound, accept immediately without loading the widened tiles.
+                let tile_pots_ref =
+                    (!mld_res.tile_potentials.is_empty()).then_some(&mld_res.tile_potentials);
                 let mut narrow_guide: Option<GuidePath> = None;
                 let mut certified_hit = false;
                 if let Some(lb) = cert_lb
@@ -902,6 +914,7 @@ impl FastRoutingEngine {
                     let narrow_cfg = BidirConfig {
                         h_scale,
                         greedy_guide: false,
+                        stop_ratio_permille: 1_000,
                         initial_upper_bound: None,
                         allowed_tiles: Some(primary),
                         fast_lane: FastLane::default(),
@@ -910,6 +923,7 @@ impl FastRoutingEngine {
                             && primary.len() >= 32
                             && ActiveQueryGuard::low_concurrency(),
                         alt: alt_ref,
+                        mld_tile_potentials: tile_pots_ref,
                     };
                     let t_s2 = telemetry.is_some().then(std::time::Instant::now);
                     let narrow_out = match &self.fkm {
@@ -968,6 +982,7 @@ impl FastRoutingEngine {
                     let s2_cfg = BidirConfig {
                         h_scale,
                         greedy_guide: false,
+                        stop_ratio_permille: 1_000,
                         initial_upper_bound: narrow_guide.as_ref().map(|g| g.total_cost),
                         allowed_tiles: Some(&corridor),
                         fast_lane: FastLane::default(),
@@ -976,6 +991,7 @@ impl FastRoutingEngine {
                             && corridor.len() >= 32
                             && ActiveQueryGuard::low_concurrency(),
                         alt: alt_ref,
+                        mld_tile_potentials: tile_pots_ref,
                     };
                     let t_s2 = telemetry.is_some().then(std::time::Instant::now);
                     let out = match &self.fkm {
@@ -1018,150 +1034,149 @@ impl FastRoutingEngine {
                     }
                     out
                 };
-                match s2_out {
-                    Ok(AstarOutcome::Found(g)) => {
-                        let best = match narrow_guide {
-                            Some(ng) if ng.total_cost < g.total_cost => ng,
-                            _ => g,
-                        };
-                        Ok(AstarOutcome::Found(best))
+                let mld_best: Option<GuidePath> = match s2_out {
+                    Ok(AstarOutcome::Found(g)) => Some(match narrow_guide {
+                        Some(ng) if ng.total_cost < g.total_cost => ng,
+                        _ => g,
+                    }),
+                    Ok(AstarOutcome::NotFound) if narrow_guide.is_some() => narrow_guide,
+                    Err(e) => {
+                        scratch.put_peer(bwd_scratch);
+                        return Err(e);
                     }
-                    Ok(AstarOutcome::NotFound) if narrow_guide.is_some() => {
-                        Ok(AstarOutcome::Found(narrow_guide.unwrap()))
+                    Ok(_) => None,
+                };
+                // Self-healing MLD discrepancy guard: when Stage 2's real cost inside the MLD
+                // corridor exceeds `mld_res.scalar_cost` by > 16% (e.g. a restricted turn, barrier,
+                // or Alpine car-train tunnel forced Stage 2 onto a large corridor-bounded detour),
+                // recover via an unrestricted search seeded with `initial_upper_bound = best.cost`.
+                let needs_fallback = match &mld_best {
+                    None => true,
+                    Some(g) => {
+                        mld_res.scalar_cost >= 15_000
+                            && f64::from(g.total_cost) > (mld_res.scalar_cost as f64) * 1.16
                     }
-                    Err(e) => Err(e),
-                    Ok(_) => {
-                        // Discard any speculative island state and share remaining timeout on fallback.
-                        island_pairs.clear_temp_pairs();
-                        let elapsed_ms = if let (Some(clock), Some(start_ms)) =
-                            (self.now_ms.as_ref(), leg_clock_start)
-                        {
-                            clock().saturating_sub(start_ms)
-                        } else {
-                            leg_wall_start.elapsed().as_millis() as u64
-                        };
-                        if let Some(limit) = orig_timeout {
-                            if elapsed_ms >= limit {
-                                scratch.put_peer(bwd_scratch);
-                                return Err(RoutingError::Timeout(limit));
-                            }
-                            ctx.config.timeout_ms = Some(limit.saturating_sub(elapsed_ms));
+                };
+                if !needs_fallback {
+                    Ok(AstarOutcome::Found(mld_best.unwrap()))
+                } else {
+                    // Discard any speculative island state and share remaining timeout on fallback.
+                    island_pairs.clear_temp_pairs();
+                    let elapsed_ms = if let (Some(clock), Some(start_ms)) =
+                        (self.now_ms.as_ref(), leg_clock_start)
+                    {
+                        clock().saturating_sub(start_ms)
+                    } else {
+                        leg_wall_start.elapsed().as_millis() as u64
+                    };
+                    if let Some(limit) = orig_timeout {
+                        if elapsed_ms >= limit {
+                            scratch.put_peer(bwd_scratch);
+                            return Err(RoutingError::Timeout(limit));
                         }
-                        let exact_cfg = BidirConfig {
-                            alt: alt_ref,
-                            ..BidirConfig::exact(h_scale)
-                        };
-                        let fb = match &self.fkm {
-                            None => run_bidir_astar_std_configured(
-                                start_wp,
-                                end_wp,
-                                exact_cfg,
-                                ref_track,
-                                ctx,
-                                graph,
-                                &self.profile,
-                                scratch,
-                                &mut bwd_scratch,
-                                eval_scratch,
-                                island_pairs,
-                                &self.cancel,
-                                self.now_ms.as_ref(),
-                            ),
-                            Some(fkm) => run_bidir_astar_kin_configured(
-                                start_wp,
-                                end_wp,
-                                exact_cfg,
-                                ref_track,
-                                fkm,
-                                ctx,
-                                graph,
-                                &self.profile,
-                                scratch,
-                                &mut bwd_scratch,
-                                eval_scratch,
-                                island_pairs,
-                                &self.cancel,
-                                self.now_ms.as_ref(),
-                            ),
-                        };
-                        ctx.config.timeout_ms = orig_timeout;
-                        match fb {
-                            Err(RoutingError::Timeout(_)) => {
-                                Err(RoutingError::Timeout(orig_timeout.unwrap_or(0)))
-                            }
-                            other => other,
+                        ctx.config.timeout_ms = Some(limit.saturating_sub(elapsed_ms));
+                    }
+                    let exact_cfg = BidirConfig {
+                        alt: alt_ref,
+                        initial_upper_bound: mld_best.as_ref().map(|g| g.total_cost),
+                        ..BidirConfig::exact(h_scale)
+                    };
+                    let t_fb = telemetry.is_some().then(std::time::Instant::now);
+                    let fb = match &self.fkm {
+                        None => run_bidir_astar_std_configured(
+                            start_wp,
+                            end_wp,
+                            exact_cfg,
+                            ref_track,
+                            ctx,
+                            graph,
+                            &self.profile,
+                            scratch,
+                            &mut bwd_scratch,
+                            eval_scratch,
+                            island_pairs,
+                            &self.cancel,
+                            self.now_ms.as_ref(),
+                        ),
+                        Some(fkm) => run_bidir_astar_kin_configured(
+                            start_wp,
+                            end_wp,
+                            exact_cfg,
+                            ref_track,
+                            fkm,
+                            ctx,
+                            graph,
+                            &self.profile,
+                            scratch,
+                            &mut bwd_scratch,
+                            eval_scratch,
+                            island_pairs,
+                            &self.cancel,
+                            self.now_ms.as_ref(),
+                        ),
+                    };
+                    if let (Some(t0), Some(tel)) = (t_fb, telemetry.as_deref_mut()) {
+                        tel.s2_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        tel.s2_pops += scratch.last_settled_pops + bwd_scratch.last_settled_pops;
+                        tel.s2_tiles = graph.tiles.len();
+                    }
+                    ctx.config.timeout_ms = orig_timeout;
+                    match fb {
+                        Ok(AstarOutcome::Found(g)) => {
+                            let best = match mld_best {
+                                Some(mb) if mb.total_cost <= g.total_cost => mb,
+                                _ => g,
+                            };
+                            Ok(AstarOutcome::Found(best))
                         }
+                        Ok(AstarOutcome::NotFound) if mld_best.is_some() => {
+                            Ok(AstarOutcome::Found(mld_best.unwrap()))
+                        }
+                        Err(RoutingError::Timeout(_)) => {
+                            Err(RoutingError::Timeout(orig_timeout.unwrap_or(0)))
+                        }
+                        other => other,
                     }
                 }
             } else if use_two_stage {
-                let (s1_cfg, s1_fallback_cfg) = if self.fkm.is_some() {
-                    let g1_fb = if p1 > 0.0 { p1 } else { 1.4 };
-                    (
-                        BidirConfig {
-                            h_scale: 1.15,
-                            greedy_guide: false,
-                            initial_upper_bound: None,
-                            allowed_tiles: None,
-                            fast_lane: FastLane {
-                                max_cost_factor: 0.0,
-                                min_speed_kmh: 75.0,
-                                exempt_radius_m: 8_000.0,
-                            },
-                            corridor_preloaded: false,
-                            parallel_stage2: false,
-                            alt: alt_ref,
-                        },
-                        BidirConfig {
-                            h_scale: g1_fb,
-                            greedy_guide: true,
-                            initial_upper_bound: None,
-                            allowed_tiles: None,
-                            fast_lane: FastLane::default(),
-                            corridor_preloaded: false,
-                            parallel_stage2: false,
-                            alt: alt_ref,
-                        },
-                    )
-                } else {
-                    let base_h = if p1 > 0.0 { p1.min(1.55) } else { 1.5 };
-                    let dist_ramp = ((airdist_m - 100_000.0) / 60_000.0).clamp(0.0, 1.0);
-                    let g1_h = (base_h + 0.20 * dist_ramp).min(1.70);
-                    let fast_lane = if airdist_m >= 30_000.0 {
-                        FastLane {
-                            max_cost_factor: 3.5,
-                            min_speed_kmh: 0.0,
-                            exempt_radius_m: 5_000.0,
-                        }
+                // Stage 1: Unfiltered balanced Bidirectional A* (`greedy_guide: false`, zero
+                // road-dropping FastLane) with a 3% Stage-1 optimality-gap stop (`stop_ratio: 970`)
+                // and compile-time probed `typical_road_cf()` heuristic calibration.
+                // Stopping at 0.97 * ub cuts off the expensive fat tail of Stage 1 while keeping a
+                // tight mathematical bound on guide quality so Stage 2's 1-tile corridor refines to
+                // exact parity without ever dropping Alpine passes, bridges, or trails.
+                let s1_h = if self.fkm.is_some() {
+                    if is_kin_nocost {
+                        1.15
+                    } else if p1 > 0.0 {
+                        p1.clamp(1.30, 1.50)
                     } else {
-                        FastLane::default()
-                    };
-                    (
-                        BidirConfig {
-                            h_scale: g1_h,
-                            greedy_guide: true,
-                            initial_upper_bound: None,
-                            allowed_tiles: None,
-                            fast_lane,
-                            corridor_preloaded: false,
-                            parallel_stage2: false,
-                            alt: alt_ref,
-                        },
-                        BidirConfig {
-                            h_scale: g1_h,
-                            greedy_guide: true,
-                            initial_upper_bound: None,
-                            allowed_tiles: None,
-                            fast_lane: FastLane::default(),
-                            corridor_preloaded: false,
-                            parallel_stage2: false,
-                            alt: alt_ref,
-                        },
-                    )
+                        1.35
+                    }
+                } else if certified_min_cf <= 0.0 {
+                    let typ = self.profile.typical_road_cf();
+                    (typ * 1.45).clamp(1.45, 3.00)
+                } else {
+                    let base_h = if p1 > 0.0 { p1.min(1.50) } else { 1.50 };
+                    let dist_ramp = ((airdist_m - 100_000.0) / 80_000.0).clamp(0.0, 1.0);
+                    (base_h + 0.15 * dist_ramp).min(1.65)
+                };
+                let s1_cfg = BidirConfig {
+                    h_scale: s1_h,
+                    greedy_guide: false,
+                    stop_ratio_permille: 970,
+                    initial_upper_bound: None,
+                    allowed_tiles: None,
+                    fast_lane: FastLane::default(),
+                    corridor_preloaded: false,
+                    parallel_stage2: false,
+                    alt: alt_ref,
+                    mld_tile_potentials: None,
                 };
                 let orig_timeout = ctx.config.timeout_ms;
                 let s1_clock_start = self.now_ms.as_ref().map(|f| f());
                 let s1_wall_start = std::time::Instant::now();
-                let mut s1_out = match &self.fkm {
+                let s1_out = match &self.fkm {
                     None => run_bidir_astar_std_configured(
                         start_wp,
                         end_wp,
@@ -1194,58 +1209,7 @@ impl FastRoutingEngine {
                         self.now_ms.as_ref(),
                     ),
                 };
-                let mut s1_pops = scratch.last_settled_pops + bwd_scratch.last_settled_pops;
-                // Automatic unfiltered Stage-1 fallback if fast-lane graph was disconnected
-                // (e.g., an unpaved mountain pass or ferry where all crossings exceed max_cost_factor).
-                if s1_cfg.fast_lane.is_active()
-                    && matches!(s1_out, Ok(AstarOutcome::NotFound | AstarOutcome::Island))
-                {
-                    let elapsed_ms = if let (Some(clock), Some(start_ms)) =
-                        (self.now_ms.as_ref(), s1_clock_start)
-                    {
-                        clock().saturating_sub(start_ms)
-                    } else {
-                        s1_wall_start.elapsed().as_millis() as u64
-                    };
-                    if let Some(limit) = orig_timeout {
-                        ctx.config.timeout_ms = Some(limit.saturating_sub(elapsed_ms));
-                    }
-                    s1_out = match &self.fkm {
-                        None => run_bidir_astar_std_configured(
-                            start_wp,
-                            end_wp,
-                            s1_fallback_cfg,
-                            ref_track,
-                            ctx,
-                            graph,
-                            &self.profile,
-                            scratch,
-                            &mut bwd_scratch,
-                            eval_scratch,
-                            island_pairs,
-                            &self.cancel,
-                            self.now_ms.as_ref(),
-                        ),
-                        Some(fkm) => run_bidir_astar_kin_configured(
-                            start_wp,
-                            end_wp,
-                            s1_fallback_cfg,
-                            ref_track,
-                            fkm,
-                            ctx,
-                            graph,
-                            &self.profile,
-                            scratch,
-                            &mut bwd_scratch,
-                            eval_scratch,
-                            island_pairs,
-                            &self.cancel,
-                            self.now_ms.as_ref(),
-                        ),
-                    };
-                    ctx.config.timeout_ms = orig_timeout;
-                    s1_pops += scratch.last_settled_pops + bwd_scratch.last_settled_pops;
-                }
+                let s1_pops = scratch.last_settled_pops + bwd_scratch.last_settled_pops;
                 if let Some(tel) = telemetry.as_deref_mut() {
                     tel.s1_ms += s1_wall_start.elapsed().as_secs_f64() * 1000.0;
                     tel.s1_pops += s1_pops;
@@ -1290,6 +1254,7 @@ impl FastRoutingEngine {
                         let s2_cfg = BidirConfig {
                             h_scale,
                             greedy_guide: false,
+                            stop_ratio_permille: 1_000,
                             initial_upper_bound: Some(guide1.total_cost),
                             allowed_tiles: Some(&corridor),
                             fast_lane: FastLane::default(),
@@ -1298,6 +1263,7 @@ impl FastRoutingEngine {
                                 && corridor.len() >= 48
                                 && ActiveQueryGuard::low_concurrency(),
                             alt: alt_ref,
+                            mld_tile_potentials: None,
                         };
                         let t_s2 = telemetry.is_some().then(std::time::Instant::now);
                         let s2_out = match &self.fkm {

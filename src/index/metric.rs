@@ -347,10 +347,20 @@ pub fn guide_kin_arc_cost(
         let time_s = dist / v;
         let f_air = km.f_air * (1.0 + fkm.tcorr);
         let f_drag = km.f_roll + f_air * v * v;
-        let f_climb = (dh * km.total_weight * 9.81 / dist).max(-f_drag);
-        let energy = (dist * (f_drag + f_climb)).max(0.0) + time_s * km.p_standby;
-        let c =
-            energy * fkm.inv_cost0 + time_s * fkm.pw_over_cost0 + dist * f64::from(wp.cost_factor);
+        // Match `kernel_kin.rs`: gravitational potential energy `m*g*dh` is conservative and
+        // subtracted from `dissipated_energy`; only drag, rolling resistance, standby power,
+        // and steep downhill braking/recuperation losses contribute to energy cost.
+        let fh = dh * km.total_weight * 9.81 / dist;
+        let f_recup = (-(f_drag + fh)).max(0.0);
+        let ie_recup = dist * f_recup * (1.0 - km.recup_efficiency);
+        let eaux = time_s * km.p_standby;
+        let dissipated = dist * f_drag + ie_recup - ie_recup.max(eaux) * 0.5 + eaux;
+        let way_cost = if fkm.no_cost {
+            0.0
+        } else {
+            dist * f64::from(wp.cost_factor) + 0.5
+        };
+        let c = (dissipated.max(0.0) + km.pw * time_s) * fkm.inv_cost0 + way_cost;
         total += c.max(1.0);
         lon1 = lon2;
         lat1 = lat2;

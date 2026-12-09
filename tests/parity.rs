@@ -257,3 +257,53 @@ fn engine_modes_roundtrip_info_elev_cancel_and_kinematic() {
         Err(RoutingError::Cancelled)
     ));
 }
+
+#[test]
+fn heldout_island_recovery_regressions() {
+    let Some((seg, prof_dir)) = workspace_paths() else {
+        return;
+    };
+    let source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::new(&seg));
+    let cases = [
+        (
+            "s_0085_car-vario",
+            "car-vario",
+            (7.14630, 49.74583),
+            (7.15672, 49.72868),
+            0.5,
+        ),
+        (
+            "r_0377_trekking",
+            "trekking",
+            (9.57752, 53.64305),
+            (9.69909, 53.75733),
+            0.5,
+        ),
+        (
+            "s_0051_mtb",
+            "mtb",
+            (11.26445, 51.17396),
+            (11.26043, 51.11697),
+            0.5,
+        ),
+    ];
+    for (name, prof, a, b, max_pct) in cases {
+        let p = load_profile(&prof_dir, prof, &[]);
+        let c_eng = RoutingEngine::new(Arc::clone(&source), Arc::clone(&p));
+        let f_eng = FastRoutingEngine::new(Arc::clone(&source), Arc::clone(&p));
+        let req = req_from_coords(&[a, b]);
+        let ct = c_eng.route(&req).expect("core").track.unwrap();
+        let ft = f_eng
+            .route(&req)
+            .unwrap_or_else(|e| panic!("[{name}] fast route failed: {e:?}"))
+            .track
+            .unwrap();
+        let pct = (ft.cost - ct.cost) as f64 / ct.cost.max(1) as f64 * 100.0;
+        assert!(
+            pct <= max_pct,
+            "[{name}] cost delta {pct:+.2}% exceeded {max_pct:.2}% (fast={} vs core={})",
+            ft.cost,
+            ct.cost
+        );
+    }
+}

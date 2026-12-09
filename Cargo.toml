@@ -17,6 +17,7 @@ brouter-mapaccess = { git = "https://github.com/jb381/brouter-rust.git", rev = "
 brouter-core = { git = "https://github.com/jb381/brouter-rust.git", rev = "570e25a0f5ece446bf9d4ed02902368c335c1987" }
 
 crc32fast = "1.5"
+memmap2 = "0.9"
 hashbrown = "0.17"
 rustc-hash = "2.1"
 parking_lot = "0.12"

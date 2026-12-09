@@ -601,8 +601,11 @@ pub fn run_astar_std(
                 let next_id64 = next_coord.pack_id();
                 next_id64 == end_id1 || next_id64 == end_id2
             };
-            // Exact dead-end pruning: a degree-1 interior node can never lead anywhere except back
-            if !is_final_link
+            // Exact dead-end pruning: a degree-1 interior node can never lead anywhere except back.
+            // Keep spurs active during the first `MAX_NODES_ISLAND_CHECK` visits so a small island
+            // blacklists all of its dead-end spurs in one freeze cycle (matching `brouter-core`).
+            if nodes_visited > MAX_NODES_ISLAND_CHECK
+                && !is_final_link
                 && cur_ov.node_deg(t_local) <= 1
                 && !cur_ov.node_has_ext_links(t_local)
             {
@@ -810,6 +813,9 @@ pub fn run_astar_std(
     }
 
     if nodes_visited < MAX_NODES_ISLAND_CHECK && island_pairs.freeze_count() < 5 {
+        if nodes_visited == 0 {
+            island_pairs.add_temp_pair(start_id1, start_id2);
+        }
         return Ok(AstarOutcome::Island);
     }
 
@@ -1046,7 +1052,8 @@ pub fn run_astar_kin(
                 let next_id64 = next_coord.pack_id();
                 next_id64 == end_id1 || next_id64 == end_id2
             };
-            if !is_final_link
+            if nodes_visited > MAX_NODES_ISLAND_CHECK
+                && !is_final_link
                 && cur_ov.node_deg(t_local) <= 1
                 && !cur_ov.node_has_ext_links(t_local)
             {
@@ -1257,6 +1264,9 @@ pub fn run_astar_kin(
     }
 
     if nodes_visited < MAX_NODES_ISLAND_CHECK && island_pairs.freeze_count() < 5 {
+        if nodes_visited == 0 {
+            island_pairs.add_temp_pair(start_id1, start_id2);
+        }
         return Ok(AstarOutcome::Island);
     }
 
