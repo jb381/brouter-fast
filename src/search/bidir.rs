@@ -413,7 +413,7 @@ trait Model: Copy + Sync {
     ) {
     }
 
-    fn meeting_slack(self, ctx: &SearchContext) -> i64;
+    fn meeting_slack(self, ctx: &SearchContext, profile: &CompiledFastProfile) -> i64;
 
     #[allow(clippy::too_many_arguments)]
     fn fallback(
@@ -476,9 +476,16 @@ impl Model for Std {
         )
     }
 
-    fn meeting_slack(self, ctx: &SearchContext) -> i64 {
+    fn meeting_slack(self, ctx: &SearchContext, profile: &CompiledFastProfile) -> i64 {
         // Budget 60 cost units per metre of elevation buffer, in micrometres.
-        (i64::from(ctx.config.elevation_max_buffer) * 60 / 1_000_000).clamp(0, 10_000) + 32
+        // Non-certified StdModel profiles (e.g. mtb.brf with 15 initial classifiers and
+        // 30-1000 initialcost transitions) need extra slack for boundary classifier asymmetry.
+        let base = (i64::from(ctx.config.elevation_max_buffer) * 60 / 1_000_000).clamp(0, 10_000);
+        if profile.min_certified_cost_factor() <= 0.0 {
+            base + 2_500
+        } else {
+            base + 32
+        }
     }
 
     fn fallback(
@@ -563,7 +570,7 @@ impl Model for &FastKinematicParams {
         );
     }
 
-    fn meeting_slack(self, _: &SearchContext) -> i64 {
+    fn meeting_slack(self, _: &SearchContext, _: &CompiledFastProfile) -> i64 {
         // Allow for speed recovery and the angular decay over a few junctions.
         let energy_cost = self.half_weight * self.inner.vmax.powi(2) * self.inv_cost0;
         let turn_time = 40.0 + 4.0 * self.inner.turn_angle_decay_time;
@@ -1107,7 +1114,7 @@ impl<M: Model> Search<'_, M> {
 
         let prune_limit: Option<i64> = self
             .effective_upper_bound()
-            .map(|c| i64::from(c) + self.model.meeting_slack(ctx));
+            .map(|c| i64::from(c) + self.model.meeting_slack(ctx, self.profile));
 
         self.model
             .prepare(label, ctx.inverse_direction, graph, &mut scratch.pre_paths);
@@ -1203,7 +1210,8 @@ impl<M: Model> Search<'_, M> {
             if target_node == step.source {
                 continue;
             }
-            let dir = (base_dir_arc + (entry.edge_id << 1) + u32::from(entry.is_reverse())) as usize;
+            let dir =
+                (base_dir_arc + (entry.edge_id << 1) + u32::from(entry.is_reverse())) as usize;
             if scratch.is_closed(dir) {
                 continue;
             }
@@ -1361,9 +1369,9 @@ impl<M: Model> Search<'_, M> {
                 reverse: entry.is_reverse(),
                 fast_dist_m: entry.fast_dist_m,
             };
-            let Some(mut next_label) = self
-                .model
-                .advance(&cur_label, next_arc, &[], env, ctx, eval)
+            let Some(mut next_label) =
+                self.model
+                    .advance(&cur_label, next_arc, &[], env, ctx, eval)
             else {
                 return;
             };
@@ -1406,9 +1414,9 @@ impl<M: Model> Search<'_, M> {
         }
 
         let target_coord = src_ov.raw.nodes[cur_label.step().target.local_idx()].coord;
-        let (key, lb) = self
-            .potentials
-            .key_and_bound(cur_label.step().cost, target_coord, backward);
+        let (key, lb) =
+            self.potentials
+                .key_and_bound(cur_label.step().cost, target_coord, backward);
         if let Some(limit) = prune_limit
             && lb > limit
         {
@@ -1443,9 +1451,9 @@ impl<M: Model> Search<'_, M> {
             if terminal {
                 ctx.set_waypoint(target(end.crosspoint), None, true);
             }
-            let candidate =
-                self.model
-                    .advance(&origin, arc, &scratch.pre_paths, env, ctx, eval);
+            let candidate = self
+                .model
+                .advance(&origin, arc, &scratch.pre_paths, env, ctx, eval);
             if terminal {
                 ctx.unset_waypoint();
             }
@@ -1480,9 +1488,9 @@ impl<M: Model> Search<'_, M> {
                 ctx.set_waypoint(target(end.crosspoint), None, true);
             }
             let origin = M::labels(scratch)[holder as usize];
-            let candidate =
-                self.model
-                    .advance(&origin, arc, &scratch.pre_paths, env, ctx, eval);
+            let candidate = self
+                .model
+                .advance(&origin, arc, &scratch.pre_paths, env, ctx, eval);
             if terminal {
                 ctx.unset_waypoint();
             }
@@ -1863,7 +1871,7 @@ fn run_frontiers<M: Model>(
 ) -> Result<AstarOutcome> {
     let mut visits = [0usize; 2];
     let mut reverse = false;
-    let slack = search.model.meeting_slack(ctx);
+    let slack = search.model.meeting_slack(ctx, search.profile);
     let mut had_meeting = false;
     let mut greedy_post_pops = 0usize;
     forward.reset_pass(graph.total_dir_arcs());
@@ -2123,9 +2131,8 @@ impl<M: Model> WaveSpec<'_, M> {
                 if target_node == step.source {
                     continue;
                 }
-                let next_dir = (base_dir_arc
-                    + (entry.edge_id << 1)
-                    + u32::from(entry.is_reverse())) as usize;
+                let next_dir =
+                    (base_dir_arc + (entry.edge_id << 1) + u32::from(entry.is_reverse())) as usize;
                 if scratch.is_closed(next_dir) {
                     continue;
                 }
@@ -2182,7 +2189,9 @@ impl<M: Model> WaveSpec<'_, M> {
                         const CORRIDOR_CELL_SIZE: i32 = 1_000_000 / 32;
                         let ilon = target_coord.ilon.rem_euclid(360_000_000);
                         let ilat = target_coord.ilat.clamp(0, 179_999_999);
-                        if !allowed.contains(&(ilon / CORRIDOR_CELL_SIZE, ilat / CORRIDOR_CELL_SIZE)) {
+                        if !allowed
+                            .contains(&(ilon / CORRIDOR_CELL_SIZE, ilat / CORRIDOR_CELL_SIZE))
+                        {
                             continue;
                         }
                     }
@@ -2261,9 +2270,9 @@ impl<M: Model> WaveSpec<'_, M> {
                 reverse: entry.is_reverse(),
                 fast_dist_m: entry.fast_dist_m,
             };
-            let Some(mut next_label) = self
-                .model
-                .advance(&cur_label, next_arc, &[], env, ctx, eval)
+            let Some(mut next_label) =
+                self.model
+                    .advance(&cur_label, next_arc, &[], env, ctx, eval)
             else {
                 return;
             };
@@ -2306,9 +2315,9 @@ impl<M: Model> WaveSpec<'_, M> {
         }
 
         let target_coord = src_ov.raw.nodes[cur_label.step().target.local_idx()].coord;
-        let (key, lb) = self
-            .potentials
-            .key_and_bound(cur_label.step().cost, target_coord, backward);
+        let (key, lb) =
+            self.potentials
+                .key_and_bound(cur_label.step().cost, target_coord, backward);
         if let Some(limit) = prune_limit
             && lb > limit
         {
@@ -2341,9 +2350,9 @@ impl<M: Model> WaveSpec<'_, M> {
             if terminal {
                 ctx.set_waypoint(target(end.crosspoint), None, true);
             }
-            let candidate =
-                self.model
-                    .advance(&origin, arc, &scratch.pre_paths, env, ctx, eval);
+            let candidate = self
+                .model
+                .advance(&origin, arc, &scratch.pre_paths, env, ctx, eval);
             if terminal {
                 ctx.unset_waypoint();
             }
@@ -2359,9 +2368,7 @@ impl<M: Model> WaveSpec<'_, M> {
                 terminals_out.push((dir, best));
                 return;
             }
-            let (key, lb) = self
-                .potentials
-                .key_and_bound(cost, target_coord, backward);
+            let (key, lb) = self.potentials.key_and_bound(cost, target_coord, backward);
             if let Some(limit) = prune_limit
                 && lb > limit
             {
@@ -2379,9 +2386,9 @@ impl<M: Model> WaveSpec<'_, M> {
                 ctx.set_waypoint(target(end.crosspoint), None, true);
             }
             let origin = M::labels(scratch)[holder as usize];
-            let candidate =
-                self.model
-                    .advance(&origin, arc, &scratch.pre_paths, env, ctx, eval);
+            let candidate = self
+                .model
+                .advance(&origin, arc, &scratch.pre_paths, env, ctx, eval);
             if terminal {
                 ctx.unset_waypoint();
             }
@@ -2451,7 +2458,7 @@ fn run_frontiers_parallel<M: Model>(
     const WAVE_POPS: usize = 2048;
 
     let mut visits = [0usize; 2];
-    let slack = search.model.meeting_slack(ctx);
+    let slack = search.model.meeting_slack(ctx, search.profile);
     let mut had_meeting = false;
     let total_arcs = graph.total_dir_arcs();
     forward.reset_pass(total_arcs);
@@ -2548,9 +2555,7 @@ fn run_frontiers_parallel<M: Model>(
             break;
         }
 
-        let prune_limit = search
-            .effective_upper_bound()
-            .map(|c| i64::from(c) + slack);
+        let prune_limit = search.effective_upper_bound().map(|c| i64::from(c) + slack);
         let f_len = forward.heap.len();
         let b_len = backward.heap.len();
         let f_budget = if f_len > b_len.saturating_mul(2) {

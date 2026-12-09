@@ -217,8 +217,8 @@ fn replay_std_section(
         *ehbu -= reduce;
         let mut ele_cost = 0.0f32;
         if wp.uphill_cost_div > 0 {
-            ele_cost += (reduce as f32).min(dist_f32 * wp.uphill_max_slope_10k)
-                / wp.uphill_cost_div as f32;
+            ele_cost +=
+                (reduce as f32).min(dist_f32 * wp.uphill_max_slope_10k) / wp.uphill_cost_div as f32;
         }
         if wp.uphill_max_slope_div > 0 {
             ele_cost += (0.0f32).max(reduce as f32 - dist_f32 * wp.uphill_max_slope_10k)
@@ -521,7 +521,11 @@ fn eval_detour_message(
     let lon1 = src_raw.coord.ilon;
     let lat1 = src_raw.coord.ilat;
     let (lon2, lat2, origin_ele2) = if !tps.is_empty() {
-        let tp = if is_reverse { tps[tps.len() - 1] } else { tps[0] };
+        let tp = if is_reverse {
+            tps[tps.len() - 1]
+        } else {
+            tps[0]
+        };
         (tp.coord.ilon, tp.coord.ilat, tp.selev)
     } else {
         (target_coord.ilon, target_coord.ilat, target_selev)
@@ -691,7 +695,8 @@ fn eval_detour_message(
     msg.lon = lon2;
     msg.lat = lat2;
     msg.ele = origin_ele2;
-    msg.way_key_values = Some(profile.format_way_tags(is_reverse, owner_ov.raw.way_tags(way_tag_id)));
+    msg.way_key_values =
+        Some(profile.format_way_tags(is_reverse, owner_ov.raw.way_tags(way_tag_id)));
     Some(msg)
 }
 
@@ -996,7 +1001,8 @@ pub fn replay_guide_track(
             );
         }
 
-        let way_desc_str = profile.format_way_tags(arc.is_reverse, owner_ov.raw.way_tags(raw_link.way_tag_id));
+        let way_desc_str =
+            profile.format_way_tags(arc.is_reverse, owner_ov.raw.way_tags(raw_link.way_tag_id));
         let src_crossing_class = if src_raw.node_tag_id != 0 {
             src_tile.node_crossing_class[src_raw.node_tag_id as usize]
         } else {

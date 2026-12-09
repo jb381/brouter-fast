@@ -42,7 +42,9 @@ type LocalGraph = Vec<SmallVec<[(u32, u32); 4]>>;
 pub struct MldQueryResult {
     /// Shortest cost in the directed scalar guide graph.
     pub scalar_cost: u64,
-    /// Traversed 1/32° tiles and their immediate neighbors.
+    /// Tight 3x3-dilated corridor around only the #1 primary scalar path (before slack expansion).
+    pub primary_corridor: FxHashSet<(i32, i32)>,
+    /// Traversed 1/32° tiles (primary path plus near-optimal slack alternatives) and neighbors.
     pub corridor_cells: FxHashSet<(i32, i32)>,
     /// Settled labels in the bidirectional overlay search.
     pub mld_pops: usize,
@@ -173,8 +175,8 @@ struct BuildArc {
 
 #[derive(Debug, Clone, Default)]
 struct Graph {
-    offsets: Vec<u32>,
-    arcs: Vec<(u32, u32)>,
+    offsets: Box<[u32]>,
+    arcs: Box<[(u32, u32)]>,
 }
 
 impl Graph {
@@ -188,7 +190,10 @@ impl Graph {
         for u in 0..n {
             offsets[u + 1] += offsets[u];
         }
-        Self { offsets, arcs }
+        Self {
+            offsets: offsets.into_boxed_slice(),
+            arcs: arcs.into_boxed_slice(),
+        }
     }
 
     fn neighbors(&self, u: u32) -> &[(u32, u32)] {
@@ -216,7 +221,74 @@ impl Graph {
             arcs[*cursor as usize] = (u, w);
             *cursor += 1;
         }
-        Self { offsets, arcs }
+        Self {
+            offsets: offsets.into_boxed_slice(),
+            arcs: arcs.into_boxed_slice(),
+        }
+    }
+}
+
+/// Memory-compact CSR for cell shortcut matrices (`u16` local portal indices + `u32` costs,
+/// exact-sized boxed slices: 6 bytes/arc vs 8+ bytes/arc with Vec slack).
+#[derive(Debug, Clone, Default)]
+struct CompactGraph {
+    offsets: Box<[u32]>,
+    targets: Box<[u16]>,
+    costs: Box<[u32]>,
+}
+
+impl CompactGraph {
+    fn from_graph(graph: &Graph) -> Self {
+        let mut targets = Vec::with_capacity(graph.arcs.len());
+        let mut costs = Vec::with_capacity(graph.arcs.len());
+        for &(v, w) in &graph.arcs {
+            debug_assert!(v <= u32::from(u16::MAX));
+            targets.push(v as u16);
+            costs.push(w);
+        }
+        Self {
+            offsets: graph.offsets.clone(),
+            targets: targets.into_boxed_slice(),
+            costs: costs.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn neighbor_slices(&self, u: usize) -> (&[u16], &[u32]) {
+        let lo = self.offsets[u] as usize;
+        let hi = self.offsets[u + 1] as usize;
+        (&self.targets[lo..hi], &self.costs[lo..hi])
+    }
+
+    fn reverse(&self) -> Self {
+        let mut offsets = vec![0u32; self.offsets.len()];
+        for &v in &self.targets {
+            offsets[usize::from(v) + 1] += 1;
+        }
+        for u in 1..offsets.len() {
+            offsets[u] += offsets[u - 1];
+        }
+        let mut cursors = offsets.clone();
+        let mut targets = vec![0u16; self.targets.len()];
+        let mut costs = vec![0u32; self.costs.len()];
+        for u in 0..self.offsets.len().saturating_sub(1) {
+            let (ts, cs) = self.neighbor_slices(u);
+            for (&v, &w) in ts.iter().zip(cs) {
+                let cursor = &mut cursors[usize::from(v)];
+                targets[*cursor as usize] = u as u16;
+                costs[*cursor as usize] = w;
+                *cursor += 1;
+            }
+        }
+        Self {
+            offsets: offsets.into_boxed_slice(),
+            targets: targets.into_boxed_slice(),
+            costs: costs.into_boxed_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.targets.len()
     }
 }
 
@@ -231,20 +303,22 @@ struct Cell {
 
 #[derive(Debug, Clone)]
 struct Shortcuts {
-    forward: Graph,
-    backward: Graph,
+    forward: CompactGraph,
+    backward: CompactGraph,
 }
 
 impl Shortcuts {
     fn new(forward: Graph) -> Self {
+        let fwd = CompactGraph::from_graph(&forward);
+        let bwd = fwd.reverse();
         Self {
-            backward: forward.reverse(),
-            forward,
+            forward: fwd,
+            backward: bwd,
         }
     }
 
     fn len(&self) -> usize {
-        self.forward.arcs.len()
+        self.forward.len()
     }
 }
 
@@ -429,7 +503,11 @@ fn scan_tiles<'a>(
                 if !c.is_finite() || c >= 999_999.0 {
                     INF
                 } else {
-                    let base = if c <= 0.0 { 0u32 } else { (c.round() as u32).min(INF - 1) };
+                    let base = if c <= 0.0 {
+                        0u32
+                    } else {
+                        (c.round() as u32).min(INF - 1)
+                    };
                     let brake = if guide.fkm.is_some() && max_spd < 10.0 {
                         120u32
                     } else {
@@ -646,9 +724,8 @@ fn scan_tile(
                         let p = raw.nodes[u as usize].coord;
                         let dx = i64::from(p.ilon) - cx;
                         let dy = i64::from(p.ilat) - cy;
-                        let tier = u8::from(
-                            min_cf.is_finite() && node_min_cf[u as usize] > min_cf * 1.25,
-                        );
+                        let tier =
+                            u8::from(min_cf.is_finite() && node_min_cf[u as usize] > min_cf * 1.25);
                         (tier, dx * dx + dy * dy, u)
                     })
                     .unwrap()
@@ -747,7 +824,8 @@ fn scan_tile(
         }
     };
     for &u in &ext_nodes {
-        scan.boundary.push((raw.nodes[u as usize].coord, boundary(u)));
+        scan.boundary
+            .push((raw.nodes[u as usize].coord, boundary(u)));
     }
     let mut geometry = Vec::new();
     let mut pending = Vec::new();
@@ -1265,6 +1343,17 @@ impl MldIndex {
                 }
             }
         }
+        for level_cells in &mut cells {
+            for cell in level_cells {
+                cell.portals.shrink_to_fit();
+            }
+        }
+        let mut vertices = vertices;
+        vertices.shrink_to_fit();
+        let mut arc_bounds = arc_bounds;
+        arc_bounds.shrink_to_fit();
+        membership.shrink_to_fit();
+        tiles.shrink_to_fit();
         Self {
             num_levels: if vertices.is_empty() { 0 } else { LEVELS as u8 },
             num_leaves: cells[0].len() as u32,
@@ -1337,6 +1426,9 @@ impl MldIndex {
     }
 
     fn customize_cell(&self, level: usize, cell: &Cell) -> Option<Shortcuts> {
+        if cell.portals.len() > usize::from(u16::MAX) {
+            return None;
+        }
         let n = (cell.end - cell.start) as usize;
         let mut arcs = Vec::new();
         let mut heap = Heap::new();
@@ -1436,8 +1528,9 @@ impl MldIndex {
         } else {
             &matrix.forward
         };
-        for &(j, w) in graph.neighbors(i as u32) {
-            visit(cell.portals[j as usize], w);
+        let (targets, costs) = graph.neighbor_slices(i);
+        for (&j, &w) in targets.iter().zip(costs) {
+            visit(cell.portals[usize::from(j)], w);
         }
     }
 
@@ -1448,6 +1541,25 @@ impl MldIndex {
         end_nodes: [RawCoord; 2],
         active_nogos: &[NogoArea],
         inverse_direction: bool,
+    ) -> Option<MldQueryResult> {
+        self.query_corridor_for_model(
+            start_nodes,
+            end_nodes,
+            active_nogos,
+            inverse_direction,
+            false,
+        )
+    }
+
+    /// Finds a guide corridor tuned for `StdModel` (`is_kinematic = false`) or `KinematicModel`
+    /// (`is_kinematic = true`, which uses tighter motorway slack).
+    pub fn query_corridor_for_model(
+        &self,
+        start_nodes: [RawCoord; 2],
+        end_nodes: [RawCoord; 2],
+        active_nogos: &[NogoArea],
+        inverse_direction: bool,
+        is_kinematic: bool,
     ) -> Option<MldQueryResult> {
         if inverse_direction || self.vertices.is_empty() {
             return None;
@@ -1572,28 +1684,32 @@ impl MldIndex {
             }
         }
         unpack.collect(self, &mut corridor, true, Some(&mut primary_l1))?;
+        let primary_corridor = corridor.clone();
 
         // Phase 2: near-optimal corridor expansion to cover competing valleys/passes/motorways
         // within a bounded slack of the scalar optimum:
-        // - Regional routes (up to 220 primary tiles): allow 12% scalar slack and open traversed
-        //   Level-1 cells for leaf-level alternatives when their number is small.
-        // - Long inter-regional routes (221..350 tiles): continue the already-settled Level-2
-        //   frontiers directly (+10% slack) with zero pop exhaustion.
-        // - Corridors with more than 350 primary tiles: use 3% Level-2 slack to limit tile loading.
+        // - Kinematic models (cars/velomobiles): tight +3% Level-2 slack keeps motorway corridors
+        //   compact (~370-560 tiles) while still capturing competing Autobahn branches.
+        // - Regional StdModel routes (up to 220 primary tiles): +12% slack with traversed Level-1
+        //   cells opened for leaf-level valley/lake alternatives.
+        // - Long inter-regional StdModel routes (221..350 tiles): +10% Level-2 slack.
+        // - Very long corridors (> 350 primary tiles): +3% Level-2 slack.
         if scalar_cost >= 15_000 {
             let primary_tiles = corridor.len();
-            let (slack_pct, max_corridor_tiles) = if primary_tiles <= 75 {
+            let (slack_pct, max_corridor_tiles) = if is_kinematic {
+                (3u64, primary_tiles + 64)
+            } else if primary_tiles <= 75 {
                 (12u64, primary_tiles + 48)
             } else if primary_tiles <= 220 {
                 (12u64, (primary_tiles * 5 / 2).min(460))
             } else if primary_tiles <= 350 {
-                (10u64, (primary_tiles * 2 + 100).min(640))
+                (10u64, (primary_tiles * 2 + 100).min(610))
             } else {
                 (3u64, primary_tiles + 60)
             };
             let slack = 2 * (scalar_cost * slack_pct / 100);
             let limit = reduced_cost.saturating_add(slack);
-            if primary_tiles <= 220 && primary_l1.len() <= 6 {
+            if !is_kinematic && primary_tiles <= 220 && primary_l1.len() <= 6 {
                 let mut view2 = view;
                 for &l1 in &primary_l1 {
                     view2.open[1][l1 as usize] = true;
@@ -1654,10 +1770,9 @@ impl MldIndex {
                         continue;
                     }
                     dilate_cross(&mut corridor, tile_of(self.vertices[m as usize].hub));
-                    for (search, reverse, walked) in [
-                        (&fwd2, false, &mut wf2),
-                        (&rev2, true, &mut wr2),
-                    ] {
+                    for (search, reverse, walked) in
+                        [(&fwd2, false, &mut wf2), (&rev2, true, &mut wr2)]
+                    {
                         let mut u = m;
                         while walked.insert(u)
                             && let Some(label) = search.labels.get(&u)
@@ -1744,6 +1859,7 @@ impl MldIndex {
 
         Some(MldQueryResult {
             scalar_cost,
+            primary_corridor,
             corridor_cells: corridor,
             mld_pops: pops,
             dirty_cells,
@@ -1863,7 +1979,7 @@ impl MldIndex {
             for cell in cells {
                 w.write_all(&[u8::from(cell.matrix.is_some())])?;
                 if let Some(matrix) = &cell.matrix {
-                    write_graph(w, &matrix.forward)?;
+                    write_compact_graph(w, &matrix.forward)?;
                 }
             }
         }
@@ -1985,7 +2101,10 @@ impl MldIndex {
                 if tag == [0] {
                     continue;
                 }
-                if tag != [1] || !this.children_customized(level, cell) {
+                if tag != [1]
+                    || !this.children_customized(level, cell)
+                    || cell.portals.len() > usize::from(u16::MAX)
+                {
                     return Err(invalid("invalid matrix or uncustomized children"));
                 }
                 let remaining = MATRIX_BUDGET - this.total_matrix_entries as usize;
@@ -2488,8 +2607,24 @@ fn write_graph(w: &mut impl Write, graph: &Graph) -> io::Result<()> {
     Ok(())
 }
 
+fn write_compact_graph(w: &mut impl Write, graph: &CompactGraph) -> io::Result<()> {
+    for u in 0..graph.offsets.len().saturating_sub(1) {
+        let (targets, costs) = graph.neighbor_slices(u);
+        put_var(w, targets.len() as u32)?;
+        let mut previous = 0u32;
+        for (&v, &cost) in targets.iter().zip(costs) {
+            let v = u32::from(v);
+            put_var(w, v - previous)?;
+            put_var(w, cost)?;
+            previous = v;
+        }
+    }
+    Ok(())
+}
+
 fn read_graph(r: &mut impl Read, n: u32, limit: usize) -> io::Result<Graph> {
-    let mut offsets = vec![0];
+    let mut offsets = Vec::with_capacity(n as usize + 1);
+    offsets.push(0);
     let mut arcs = Vec::new();
     for u in 0..n {
         let degree = get_var(r)?;
@@ -2510,7 +2645,10 @@ fn read_graph(r: &mut impl Read, n: u32, limit: usize) -> io::Result<Graph> {
         }
         offsets.push(arcs.len() as u32);
     }
-    Ok(Graph { offsets, arcs })
+    Ok(Graph {
+        offsets: offsets.into_boxed_slice(),
+        arcs: arcs.into_boxed_slice(),
+    })
 }
 
 fn put_var(w: &mut impl Write, mut n: u32) -> io::Result<()> {

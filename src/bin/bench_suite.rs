@@ -120,35 +120,217 @@ impl SuiteCase {
 fn all_cases() -> Vec<SuiteCase> {
     let mut cases = vec![
         // --- Short urban (2-6 km) ---
-        SuiteCase::basic("frankfurt_city_3km", "frankfurt_city", "short", "8.6821,50.1109|8.6512,50.1155", "trekking", true),
-        SuiteCase::basic("munich_city_3km", "munich_city", "short", "11.5755,48.1372|11.5400,48.1490", "trekking", true),
-        SuiteCase::basic("zurich_city_3km", "zurich_city", "short", "8.5417,47.3769|8.5170,47.3905", "trekking", true),
-        SuiteCase::basic("cologne_city_3km", "cologne_city", "short", "6.9570,50.9375|6.9250,50.9350", "fastbike", true),
-        SuiteCase::basic("basel_city_3km", "basel_city", "short", "7.5886,47.5596|7.6150,47.5480", "trekking", false),
+        SuiteCase::basic(
+            "frankfurt_city_3km",
+            "frankfurt_city",
+            "short",
+            "8.6821,50.1109|8.6512,50.1155",
+            "trekking",
+            true,
+        ),
+        SuiteCase::basic(
+            "munich_city_3km",
+            "munich_city",
+            "short",
+            "11.5755,48.1372|11.5400,48.1490",
+            "trekking",
+            true,
+        ),
+        SuiteCase::basic(
+            "zurich_city_3km",
+            "zurich_city",
+            "short",
+            "8.5417,47.3769|8.5170,47.3905",
+            "trekking",
+            true,
+        ),
+        SuiteCase::basic(
+            "cologne_city_3km",
+            "cologne_city",
+            "short",
+            "6.9570,50.9375|6.9250,50.9350",
+            "fastbike",
+            true,
+        ),
+        SuiteCase::basic(
+            "basel_city_3km",
+            "basel_city",
+            "short",
+            "7.5886,47.5596|7.6150,47.5480",
+            "trekking",
+            false,
+        ),
         // --- Medium regional & hilly (20-55 km) ---
-        SuiteCase::basic("frankfurt_wiesbaden_35km", "frankfurt_wiesbaden", "medium", "8.6821,50.1109|8.2398,50.0782", "trekking", true),
-        SuiteCase::basic("munich_starnberg_25km", "munich_starnberg", "medium", "11.5755,48.1372|11.3404,47.9972", "fastbike", true),
-        SuiteCase::basic("zurich_winterthur_25km", "zurich_winterthur", "medium", "8.5417,47.3769|8.7241,47.4988", "trekking", true),
-        SuiteCase::basic("freiburg_titisee_35km_mtb", "freiburg_titisee", "medium", "7.8421,47.9990|8.1558,47.9022", "mtb", true),
-        SuiteCase::basic("heidelberg_mannheim_20km", "heidelberg_mannheim", "medium", "8.6724,49.3988|8.4660,49.4875", "fastbike", false),
+        SuiteCase::basic(
+            "frankfurt_wiesbaden_35km",
+            "frankfurt_wiesbaden",
+            "medium",
+            "8.6821,50.1109|8.2398,50.0782",
+            "trekking",
+            true,
+        ),
+        SuiteCase::basic(
+            "munich_starnberg_25km",
+            "munich_starnberg",
+            "medium",
+            "11.5755,48.1372|11.3404,47.9972",
+            "fastbike",
+            true,
+        ),
+        SuiteCase::basic(
+            "zurich_winterthur_25km",
+            "zurich_winterthur",
+            "medium",
+            "8.5417,47.3769|8.7241,47.4988",
+            "trekking",
+            true,
+        ),
+        SuiteCase::basic(
+            "freiburg_titisee_35km_mtb",
+            "freiburg_titisee",
+            "medium",
+            "7.8421,47.9990|8.1558,47.9022",
+            "mtb",
+            true,
+        ),
+        SuiteCase::basic(
+            "heidelberg_mannheim_20km",
+            "heidelberg_mannheim",
+            "medium",
+            "8.6724,49.3988|8.4660,49.4875",
+            "fastbike",
+            false,
+        ),
         // --- Long & cross-border / Alpine / motorway (120-380 km) ---
-        SuiteCase::basic("frankfurt_cologne_180km", "frankfurt_cologne", "long", "8.6821,50.1109|6.9570,50.9375", "fastbike", true),
-        SuiteCase::basic("frankfurt_nuremberg_220km_car", "frankfurt_nuremberg_xtile", "long", "8.6821,50.1109|11.0767,49.4521", "car-vario", true),
-        SuiteCase::basic("munich_innsbruck_alps_140km", "munich_innsbruck_alps", "long", "11.5755,48.1372|11.3928,47.2692", "trekking", true),
-        SuiteCase::basic("zurich_interlaken_120km", "zurich_interlaken", "long", "8.5417,47.3769|7.8632,46.6863", "trekking", true),
-        SuiteCase::basic("basel_strasbourg_130km", "basel_strasbourg", "long", "7.5886,47.5596|7.7521,48.5734", "fastbike", true),
-        SuiteCase::basic("frankfurt_munich_380km_car", "", "long", "8.6821,50.1109|11.5755,48.1372", "car-vario", true),
-        SuiteCase::basic("stuttgart_zurich_210km", "", "long", "9.1829,48.7758|8.5417,47.3769", "fastbike", true),
+        SuiteCase::basic(
+            "frankfurt_cologne_180km",
+            "frankfurt_cologne",
+            "long",
+            "8.6821,50.1109|6.9570,50.9375",
+            "fastbike",
+            true,
+        ),
+        SuiteCase::basic(
+            "frankfurt_nuremberg_220km_car",
+            "frankfurt_nuremberg_xtile",
+            "long",
+            "8.6821,50.1109|11.0767,49.4521",
+            "car-vario",
+            true,
+        ),
+        SuiteCase::basic(
+            "munich_innsbruck_alps_140km",
+            "munich_innsbruck_alps",
+            "long",
+            "11.5755,48.1372|11.3928,47.2692",
+            "trekking",
+            true,
+        ),
+        SuiteCase::basic(
+            "zurich_interlaken_120km",
+            "zurich_interlaken",
+            "long",
+            "8.5417,47.3769|7.8632,46.6863",
+            "trekking",
+            true,
+        ),
+        SuiteCase::basic(
+            "basel_strasbourg_130km",
+            "basel_strasbourg",
+            "long",
+            "7.5886,47.5596|7.7521,48.5734",
+            "fastbike",
+            true,
+        ),
+        SuiteCase::basic(
+            "frankfurt_munich_380km_car",
+            "",
+            "long",
+            "8.6821,50.1109|11.5755,48.1372",
+            "car-vario",
+            true,
+        ),
+        SuiteCase::basic(
+            "stuttgart_zurich_210km",
+            "",
+            "long",
+            "9.1829,48.7758|8.5417,47.3769",
+            "fastbike",
+            true,
+        ),
         // --- Multi-profile matrix ---
-        SuiteCase::basic("profile_trekking", "profile_trekking", "profile", "8.6821,50.1109|8.9169,50.1328", "trekking", false),
-        SuiteCase::basic("profile_fastbike", "profile_fastbike", "profile", "8.6821,50.1109|8.9169,50.1328", "fastbike", false),
-        SuiteCase::basic("profile_gravel", "profile_gravel", "profile", "8.6821,50.1109|8.9169,50.1328", "gravel", false),
-        SuiteCase::basic("profile_mtb", "profile_mtb", "profile", "8.6821,50.1109|8.9169,50.1328", "mtb", false),
-        SuiteCase::basic("profile_car_vario", "profile_car_vario", "profile", "8.6821,50.1109|8.9169,50.1328", "car-vario", false),
-        SuiteCase::basic("profile_shortest", "profile_shortest", "profile", "8.6821,50.1109|8.9169,50.1328", "shortest", false),
-        SuiteCase::basic("profile_hiking_mtn", "profile_hiking_mtn", "profile", "7.8421,47.9990|7.9100,47.9750", "hiking-mountain", false),
-        SuiteCase::basic("profile_velomobil", "profile_velomobil", "profile", "8.6821,50.1109|8.9169,50.1328", "vm-forum-velomobil-schnell", false),
-        SuiteCase::basic("profile_car_nocost", "", "profile", "8.6821,50.1109|8.9169,50.1328", "car-vario-nocost", false),
+        SuiteCase::basic(
+            "profile_trekking",
+            "profile_trekking",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "trekking",
+            false,
+        ),
+        SuiteCase::basic(
+            "profile_fastbike",
+            "profile_fastbike",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "fastbike",
+            false,
+        ),
+        SuiteCase::basic(
+            "profile_gravel",
+            "profile_gravel",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "gravel",
+            false,
+        ),
+        SuiteCase::basic(
+            "profile_mtb",
+            "profile_mtb",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "mtb",
+            false,
+        ),
+        SuiteCase::basic(
+            "profile_car_vario",
+            "profile_car_vario",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "car-vario",
+            false,
+        ),
+        SuiteCase::basic(
+            "profile_shortest",
+            "profile_shortest",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "shortest",
+            false,
+        ),
+        SuiteCase::basic(
+            "profile_hiking_mtn",
+            "profile_hiking_mtn",
+            "profile",
+            "7.8421,47.9990|7.9100,47.9750",
+            "hiking-mountain",
+            false,
+        ),
+        SuiteCase::basic(
+            "profile_velomobil",
+            "profile_velomobil",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "vm-forum-velomobil-schnell",
+            false,
+        ),
+        SuiteCase::basic(
+            "profile_car_nocost",
+            "",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "car-vario-nocost",
+            false,
+        ),
     ];
 
     // --- Feature matrix ---
@@ -186,34 +368,88 @@ fn all_cases() -> Vec<SuiteCase> {
         cases.push(c);
     }
 
-    let mut nogo_c = SuiteCase::basic("feat_nogo_circle", "feat_nogo_circle", "feature", "8.6821,50.1109|8.6512,50.1155", "trekking", false);
+    let mut nogo_c = SuiteCase::basic(
+        "feat_nogo_circle",
+        "feat_nogo_circle",
+        "feature",
+        "8.6821,50.1109|8.6512,50.1155",
+        "trekking",
+        false,
+    );
     nogo_c.nogo_circle = Some((8.6680, 50.1135, 350.0, None));
     cases.push(nogo_c);
 
-    let mut nogo_soft = SuiteCase::basic("feat_nogo_soft", "", "feature", "8.6821,50.1109|8.6512,50.1155", "trekking", false);
+    let mut nogo_soft = SuiteCase::basic(
+        "feat_nogo_soft",
+        "",
+        "feature",
+        "8.6821,50.1109|8.6512,50.1155",
+        "trekking",
+        false,
+    );
     nogo_soft.nogo_circle = Some((8.6680, 50.1135, 350.0, Some(50.0)));
     cases.push(nogo_soft);
 
-    static POLY_PTS: &[(f64, f64)] = &[(8.664, 50.111), (8.672, 50.111), (8.672, 50.116), (8.664, 50.116)];
-    let mut nogo_p = SuiteCase::basic("feat_nogo_polygon", "feat_nogo_polygon", "feature", "8.6821,50.1109|8.6512,50.1155", "trekking", false);
+    static POLY_PTS: &[(f64, f64)] = &[
+        (8.664, 50.111),
+        (8.672, 50.111),
+        (8.672, 50.116),
+        (8.664, 50.116),
+    ];
+    let mut nogo_p = SuiteCase::basic(
+        "feat_nogo_polygon",
+        "feat_nogo_polygon",
+        "feature",
+        "8.6821,50.1109|8.6512,50.1155",
+        "trekking",
+        false,
+    );
     nogo_p.nogo_poly = Some(POLY_PTS);
     cases.push(nogo_p);
 
     static LINE_PTS: &[(f64, f64)] = &[(8.668, 50.108), (8.668, 50.118)];
-    let mut nogo_l = SuiteCase::basic("feat_nogo_polyline", "feat_nogo_polyline", "feature", "8.6821,50.1109|8.6512,50.1155", "trekking", false);
+    let mut nogo_l = SuiteCase::basic(
+        "feat_nogo_polyline",
+        "feat_nogo_polyline",
+        "feature",
+        "8.6821,50.1109|8.6512,50.1155",
+        "trekking",
+        false,
+    );
     nogo_l.nogo_polyline = Some(LINE_PTS);
     cases.push(nogo_l);
 
-    let mut vh = SuiteCase::basic("feat_voice_hints", "feat_voice_hints", "feature", "8.6821,50.1109|8.6512,50.1155", "trekking", false);
+    let mut vh = SuiteCase::basic(
+        "feat_voice_hints",
+        "feat_voice_hints",
+        "feature",
+        "8.6821,50.1109|8.6512,50.1155",
+        "trekking",
+        false,
+    );
     vh.ti_mode = Some(TurnInstructionMode::OsmAndStyle);
     cases.push(vh);
 
-    let mut direct = SuiteCase::basic("feat_direct_leg", "feat_direct_leg", "feature", "8.6821,50.1109|8.6650,50.1140|8.6512,50.1155", "trekking", false);
+    let mut direct = SuiteCase::basic(
+        "feat_direct_leg",
+        "feat_direct_leg",
+        "feature",
+        "8.6821,50.1109|8.6650,50.1140|8.6512,50.1155",
+        "trekking",
+        false,
+    );
     direct.direct_leg = Some(0);
     cases.push(direct);
 
     static OVR: &[(&str, &str)] = &[("avoid_unsafe", "1"), ("stick_to_cycleroutes", "1")];
-    let mut param_ovr = SuiteCase::basic("feat_param_override", "feat_param_override", "feature", "8.6821,50.1109|8.5600,50.1100", "trekking", false);
+    let mut param_ovr = SuiteCase::basic(
+        "feat_param_override",
+        "feat_param_override",
+        "feature",
+        "8.6821,50.1109|8.5600,50.1100",
+        "trekking",
+        false,
+    );
     param_ovr.overrides = OVR;
     cases.push(param_ovr);
 
@@ -245,12 +481,20 @@ fn build_request(case: &SuiteCase) -> RoutingRequest {
         ));
     }
     if let Some(pts) = case.nogo_poly {
-        let coords = pts.iter().map(|&(lo, la)| RawCoord::from_lon_lat(lo, la)).collect();
-        req.nogos.push(NogoArea::polygon("nogo_p", coords, true, None));
+        let coords = pts
+            .iter()
+            .map(|&(lo, la)| RawCoord::from_lon_lat(lo, la))
+            .collect();
+        req.nogos
+            .push(NogoArea::polygon("nogo_p", coords, true, None));
     }
     if let Some(pts) = case.nogo_polyline {
-        let coords = pts.iter().map(|&(lo, la)| RawCoord::from_lon_lat(lo, la)).collect();
-        req.nogos.push(NogoArea::polygon("nogo_l", coords, false, None));
+        let coords = pts
+            .iter()
+            .map(|&(lo, la)| RawCoord::from_lon_lat(lo, la))
+            .collect();
+        req.nogos
+            .push(NogoArea::polygon("nogo_l", coords, false, None));
     }
     req
 }
@@ -331,11 +575,17 @@ fn read_rss_mb() -> (f64, f64) {
     if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:")
-                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok())
+                && let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
             {
                 rss = kb / 1024.0;
             } else if let Some(rest) = line.strip_prefix("VmHWM:")
-                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok())
+                && let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
             {
                 hwm = kb / 1024.0;
             }
@@ -382,13 +632,22 @@ fn main() {
         .as_deref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<SuiteSnapshot>(&s).ok())
-        .map(|snap| snap.cases.into_iter().map(|c| (c.name.clone(), c)).collect())
+        .map(|snap| {
+            snap.cases
+                .into_iter()
+                .map(|c| (c.name.clone(), c))
+                .collect()
+        })
         .unwrap_or_default();
 
     let core_source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::new(&args.segments));
     let fast_rd5 = FastRd5Store::new(Arc::clone(&core_source), lookups.lookup_version);
     let warm_store = match args.cache_mb {
-        Some(mb) => Arc::new(FastTileStore::new(fast_rd5, mb * 1024 * 1024, mb * 1024 * 1024)),
+        Some(mb) => Arc::new(FastTileStore::new(
+            fast_rd5,
+            mb * 1024 * 1024,
+            mb * 1024 * 1024,
+        )),
         None => Arc::new(FastTileStore::with_defaults(fast_rd5)),
     };
 
@@ -517,12 +776,9 @@ fn main() {
                 Arc::new(FileSegmentSource::new(&args.segments).with_tile_cache_bytes(0));
             let cold_rd5 = FastRd5Store::new(cold_src, lookups.lookup_version);
             let cold_store = Arc::new(FastTileStore::uncached(cold_rd5));
-            let mut cold_engine = FastRoutingEngine::with_store_and_compiled(
-                cold_store,
-                Arc::clone(&fast_prof),
-                pid,
-            )
-            .with_policy(SearchPolicy::Fast);
+            let mut cold_engine =
+                FastRoutingEngine::with_store_and_compiled(cold_store, Arc::clone(&fast_prof), pid)
+                    .with_policy(SearchPolicy::Fast);
             if let Some(ref idx) = loaded_index {
                 cold_engine = cold_engine.with_index(Arc::clone(idx));
             }
@@ -584,7 +840,11 @@ fn main() {
             "!DIFF"
         };
 
-        let vs_core = if core_ms > 0.0 { core_ms / warm_ms } else { 0.0 };
+        let vs_core = if core_ms > 0.0 {
+            core_ms / warm_ms
+        } else {
+            0.0
+        };
         let vs_java = java_ms.map(|j| j / warm_ms);
         if case.in_speed_suite {
             total_warm_ms += warm_ms;
@@ -687,10 +947,18 @@ fn main() {
         "SUMMARY [{}]: vsCore WARM={:.2}x (min={:.2}x) | vsJava WARM={} | COLD={} | total_warm={:.1}ms | med={:.0}ns/pop | RSS={:.1}/{:.1} MiB | diffs={}",
         summary.tag,
         summary.warm_vs_core_geomean,
-        if summary.warm_vs_core_min.is_finite() { summary.warm_vs_core_min } else { 0.0 },
-        summary
-            .warm_vs_java_geomean
-            .map_or_else(|| "-".to_owned(), |g| format!("{g:.2}x (min={:.2}x)", summary.warm_vs_java_min.unwrap_or(0.0))),
+        if summary.warm_vs_core_min.is_finite() {
+            summary.warm_vs_core_min
+        } else {
+            0.0
+        },
+        summary.warm_vs_java_geomean.map_or_else(
+            || "-".to_owned(),
+            |g| format!(
+                "{g:.2}x (min={:.2}x)",
+                summary.warm_vs_java_min.unwrap_or(0.0)
+            )
+        ),
         summary
             .cold_vs_core_geomean
             .map_or_else(|| "-".to_owned(), |g| format!("{g:.2}x")),

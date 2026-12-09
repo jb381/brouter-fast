@@ -147,7 +147,8 @@ impl CompiledFastProfile {
         pairs: &[TagPair],
         foreign_store: &mut Vec<f32>,
     ) -> BiWayProps {
-        self.evaluate_way_tags_with_id(scratch, pairs, foreign_store).1
+        self.evaluate_way_tags_with_id(scratch, pairs, foreign_store)
+            .1
     }
 
     /// Evaluates way tags and returns `(stable_cache_id, BiWayProps)` for O(1) overlay deduplication.
@@ -220,7 +221,8 @@ impl CompiledFastProfile {
             AccessType::Forbidden
         };
 
-        let store_foreign = self.node_uses_foreign_way_vars() && access_type != AccessType::Forbidden;
+        let store_foreign =
+            self.node_uses_foreign_way_vars() && access_type != AccessType::Forbidden;
         let (fwd_foreign_off, rev_foreign_off, cached_foreign) = if store_foreign {
             let fo = append_outputs(foreign_store, fwd_outputs);
             let ro = append_outputs(foreign_store, rev_outputs);
@@ -250,9 +252,10 @@ impl CompiledFastProfile {
             let mut cached_bp = result;
             cached_bp.fwd_foreign_off = NO_FOREIGN_OUTPUTS;
             cached_bp.rev_foreign_off = NO_FOREIGN_OUTPUTS;
-            scratch
-                .way_cache
-                .insert(scratch.way_key_buf.clone(), (cid, cached_bp, cached_foreign));
+            scratch.way_cache.insert(
+                scratch.way_key_buf.clone(),
+                (cid, cached_bp, cached_foreign),
+            );
         }
         (cid, result)
     }
@@ -724,11 +727,18 @@ mod tests {
                 let store_start = foreign_store.len();
                 let got = profile.evaluate_way_tags(&mut scratch, pairs, &mut foreign_store);
                 let mut cached_foreign = Vec::new();
-                let got_cached = profile.evaluate_way_tags(&mut scratch, pairs, &mut cached_foreign);
+                let got_cached =
+                    profile.evaluate_way_tags(&mut scratch, pairs, &mut cached_foreign);
                 assert_eq!(got.access_type, got_cached.access_type);
                 assert_eq!(got.allow_start_way, got_cached.allow_start_way);
-                assert_eq!(got.fwd.cost_factor.to_bits(), got_cached.fwd.cost_factor.to_bits());
-                assert_eq!(got.rev.cost_factor.to_bits(), got_cached.rev.cost_factor.to_bits());
+                assert_eq!(
+                    got.fwd.cost_factor.to_bits(),
+                    got_cached.fwd.cost_factor.to_bits()
+                );
+                assert_eq!(
+                    got.rev.cost_factor.to_bits(),
+                    got_cached.rev.cost_factor.to_bits()
+                );
                 if ab.is_empty() {
                     assert_eq!(got.access_type, AccessType::Forbidden);
                     assert!(!got.allow_start_way);

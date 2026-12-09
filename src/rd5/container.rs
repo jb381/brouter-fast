@@ -608,10 +608,12 @@ mod tests {
         use brouter_mapaccess::FileSegmentSource;
 
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(dir) = [manifest.join("segments-full"), manifest.join("../segments-full")]
-            .into_iter()
-            .find(|d| d.join("E5_N50.rd5").is_file())
-        else {
+        let Some(dir) = [
+            manifest.join("segments-full"),
+            manifest.join("../segments-full"),
+        ]
+        .into_iter()
+        .find(|d| d.join("E5_N50.rd5").is_file()) else {
             return;
         };
         let source = Arc::new(FileSegmentSource::new(dir).with_tile_cache_bytes(0));

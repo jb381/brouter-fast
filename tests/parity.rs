@@ -229,10 +229,18 @@ fn engine_modes_roundtrip_info_elev_cancel_and_kinematic() {
     let c_pi = core.point_info(coord, 250.0).expect("core point_info");
     let f_pi = fast.point_info(coord, 250.0).expect("fast point_info");
     assert_eq!(c_pi.snapped, f_pi.snapped, "point_info snapped");
-    assert_eq!(c_pi.elevation_m(), f_pi.elevation_m(), "point_info elevation");
+    assert_eq!(
+        c_pi.elevation_m(),
+        f_pi.elevation_m(),
+        "point_info elevation"
+    );
 
     // Kinematic & KinematicNoCost profiles
-    for prof_name in ["car-vario", "car-vario-nocost", "vm-forum-velomobil-schnell"] {
+    for prof_name in [
+        "car-vario",
+        "car-vario-nocost",
+        "vm-forum-velomobil-schnell",
+    ] {
         let p = load_profile(&prof_dir, prof_name, &[]);
         let c_eng = RoutingEngine::new(Arc::clone(&source), Arc::clone(&p));
         let f_eng = FastRoutingEngine::new(Arc::clone(&source), Arc::clone(&p));

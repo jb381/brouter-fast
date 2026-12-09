@@ -432,7 +432,11 @@ impl<'a> QueryGraph<'a> {
     }
 
     #[inline]
-    pub fn link_info(&self, owner_tile: u16, raw_link_idx: u32) -> (&ProfileOverlay, &RawLink, &BiWayProps) {
+    pub fn link_info(
+        &self,
+        owner_tile: u16,
+        raw_link_idx: u32,
+    ) -> (&ProfileOverlay, &RawLink, &BiWayProps) {
         let ov = &self.tiles[owner_tile as usize].overlay;
         let link = &ov.raw.links[raw_link_idx as usize];
         let wp = ov.way_props_for_tag(link.way_tag_id);
@@ -459,7 +463,8 @@ impl<'a> QueryGraph<'a> {
         let lon_degree = ilon / 1_000_000;
         let lat_degree = ilat / 1_000_000;
 
-        let Some((divisor, _elev_type)) = self.store.rd5().divisor_for(lon_degree, lat_degree)? else {
+        let Some((divisor, _elev_type)) = self.store.rd5().divisor_for(lon_degree, lat_degree)?
+        else {
             if self.first_file_access_name.is_none() {
                 let base = brouter_mapaccess::segment_base_name(lon_degree, lat_degree);
                 self.first_file_access_name = Some(format!("{base}.rd5"));
@@ -476,8 +481,8 @@ impl<'a> QueryGraph<'a> {
         let cell_size = 1_000_000 / divisor;
         let lon_idx = ilon / cell_size;
         let lat_idx = ilat / cell_size;
-        let sub_idx = ((lat_idx - divisor * lat_degree) * divisor
-            + (lon_idx - divisor * lon_degree)) as u16;
+        let sub_idx =
+            ((lat_idx - divisor * lat_degree) * divisor + (lon_idx - divisor * lon_degree)) as u16;
         let key = TileKey {
             lon_degree,
             lat_degree,
@@ -588,9 +593,7 @@ impl<'a> QueryGraph<'a> {
                     e.owner_raw_link = raw_link_idx;
                     self.ext_adj.entry(u).or_default().push(eidx);
                 } else {
-                    let n2 = self
-                        .find_loaded_node(other_coord)
-                        .unwrap_or(PackNode::NONE);
+                    let n2 = self.find_loaded_node(other_coord).unwrap_or(PackNode::NONE);
                     let dir_arc_base = self.next_dir_arc;
                     self.next_dir_arc += 2;
                     let eidx = self.ext_edges.len() as u32;
@@ -639,9 +642,7 @@ impl<'a> QueryGraph<'a> {
                     }
                 }
                 if !matched_existing {
-                    let n1 = self
-                        .find_loaded_node(other_coord)
-                        .unwrap_or(PackNode::NONE);
+                    let n1 = self.find_loaded_node(other_coord).unwrap_or(PackNode::NONE);
                     let dir_arc_base = self.next_dir_arc;
                     self.next_dir_arc += 2;
                     let eidx = self.ext_edges.len() as u32;
@@ -828,9 +829,14 @@ impl<'a> QueryGraph<'a> {
         if e.cached_dist != 0 {
             return e.cached_dist;
         }
-        let d = distance(e.n1_coord.ilon, e.n1_coord.ilat, e.n2_coord.ilon, e.n2_coord.ilat)
-            .round()
-            .max(1.0) as i32;
+        let d = distance(
+            e.n1_coord.ilon,
+            e.n1_coord.ilat,
+            e.n2_coord.ilon,
+            e.n2_coord.ilat,
+        )
+        .round()
+        .max(1.0) as i32;
         e.cached_dist = d;
         d
     }

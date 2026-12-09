@@ -93,7 +93,10 @@ impl AltIndex {
         }
     }
 
-    fn endpoint_bounds(&self, nodes: [RawCoord; 2]) -> ([u32; NUM_LANDMARKS], [u32; NUM_LANDMARKS], bool) {
+    fn endpoint_bounds(
+        &self,
+        nodes: [RawCoord; 2],
+    ) -> ([u32; NUM_LANDMARKS], [u32; NUM_LANDMARKS], bool) {
         let c0 = self.cell_of_coord(nodes[0]);
         let c1 = self.cell_of_coord(nodes[1]);
         match (c0, c1) {
@@ -465,8 +468,11 @@ fn scan_tile_chunk(
         way_props.push(crate::types::BiWayProps::default());
         foreign_buf.clear();
         for tid in 1..n_tags {
-            let (_, bp) =
-                profile.evaluate_way_tags_with_id(&mut eval_scratch, raw.way_tags(tid as u16), &mut foreign_buf);
+            let (_, bp) = profile.evaluate_way_tags_with_id(
+                &mut eval_scratch,
+                raw.way_tags(tid as u16),
+                &mut foreign_buf,
+            );
             way_props.push(bp);
         }
 
@@ -542,11 +548,7 @@ fn scan_tile_chunk(
     })
 }
 
-fn largest_weak_component(
-    n: usize,
-    fwd: &[Vec<(u32, u32)>],
-    rev: &[Vec<(u32, u32)>],
-) -> Vec<u32> {
+fn largest_weak_component(n: usize, fwd: &[Vec<(u32, u32)>], rev: &[Vec<(u32, u32)>]) -> Vec<u32> {
     let mut visited = vec![false; n];
     let mut best: Vec<u32> = Vec::new();
     let mut stack = Vec::new();

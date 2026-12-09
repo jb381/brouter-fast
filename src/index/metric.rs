@@ -349,7 +349,8 @@ pub fn guide_kin_arc_cost(
         let f_drag = km.f_roll + f_air * v * v;
         let f_climb = (dh * km.total_weight * 9.81 / dist).max(-f_drag);
         let energy = (dist * (f_drag + f_climb)).max(0.0) + time_s * km.p_standby;
-        let c = energy * fkm.inv_cost0 + time_s * fkm.pw_over_cost0 + dist * f64::from(wp.cost_factor);
+        let c =
+            energy * fkm.inv_cost0 + time_s * fkm.pw_over_cost0 + dist * f64::from(wp.cost_factor);
         total += c.max(1.0);
         lon1 = lon2;
         lat1 = lat2;

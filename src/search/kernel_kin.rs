@@ -151,9 +151,7 @@ fn kin_section_step(
                 if (pp.classifier_mask & 32) != 0 {
                     has_res = true;
                 }
-                if pp.priority_classifier > prio
-                    || (pp.priority_classifier == prio && prio < 20)
-                {
+                if pp.priority_classifier > prio || (pp.priority_classifier == prio && prio < 20) {
                     let diff = pp.angle - angle;
                     if diff < -40.0 && diff > -140.0 {
                         has_left = true;

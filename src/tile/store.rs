@@ -15,10 +15,11 @@ use crate::tile::overlay::ProfileOverlay;
 use crate::tile::raw::decode_raw_tile;
 use crate::types::{RawTile, TileKey};
 
-/// Default byte budget for cached profile-independent decoded `RawTile`s (128 MiB).
-pub const DEFAULT_RAW_CACHE_BYTES: usize = 128 * 1024 * 1024;
-/// Default byte budget for cached per-profile `ProfileOverlay`s (128 MiB).
-pub const DEFAULT_OVERLAY_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Default byte budget for cached profile-independent decoded `RawTile`s (96 MiB).
+pub const DEFAULT_RAW_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// Default byte budget for cached per-profile `ProfileOverlay`s (256 MiB — sized to avoid
+/// multi-profile LRU thrashing on long corridors while staying well below 1 GiB RSS).
+pub const DEFAULT_OVERLAY_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 static NEXT_PROFILE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -111,6 +112,15 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> ByteLru<K, V> {
     }
 }
 
+/// Current memory usage snapshot of a `FastTileStore`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TileStoreStats {
+    pub raw_bytes: usize,
+    pub overlay_bytes: usize,
+    pub raw_entries: usize,
+    pub overlay_entries: usize,
+}
+
 /// Outcome of loading a 1/32° tile overlay.
 #[derive(Debug)]
 pub enum TileLoadResult {
@@ -134,16 +144,33 @@ impl FastTileStore {
     pub fn new(rd5: FastRd5Store, raw_cache_bytes: usize, overlay_cache_bytes: usize) -> Self {
         Self {
             rd5,
-            raw_cache: (raw_cache_bytes > 0)
-                .then(|| Mutex::new(ByteLru::new(raw_cache_bytes))),
+            raw_cache: (raw_cache_bytes > 0).then(|| Mutex::new(ByteLru::new(raw_cache_bytes))),
             overlay_cache: (overlay_cache_bytes > 0)
                 .then(|| Mutex::new(ByteLru::new(overlay_cache_bytes))),
         }
     }
 
-    /// Creates a store with default warm cache budgets (256 MiB raw + 256 MiB overlays).
+    /// Creates a store with default warm cache budgets (96 MiB raw + 256 MiB overlays).
     pub fn with_defaults(rd5: FastRd5Store) -> Self {
         Self::new(rd5, DEFAULT_RAW_CACHE_BYTES, DEFAULT_OVERLAY_CACHE_BYTES)
+    }
+
+    /// Returns a snapshot of current cache memory usage and entry counts.
+    pub fn stats(&self) -> TileStoreStats {
+        let (raw_bytes, raw_entries) = self.raw_cache.as_ref().map_or((0, 0), |rc| {
+            let g = rc.lock();
+            (g.used_bytes, g.map.len())
+        });
+        let (overlay_bytes, overlay_entries) = self.overlay_cache.as_ref().map_or((0, 0), |oc| {
+            let g = oc.lock();
+            (g.used_bytes, g.map.len())
+        });
+        TileStoreStats {
+            raw_bytes,
+            overlay_bytes,
+            raw_entries,
+            overlay_entries,
+        }
     }
 
     /// Creates a zero-cache cold store (decodes every touched tile fresh per query,
@@ -251,7 +278,9 @@ impl FastTileStore {
         let approx = if self.raw_cache.is_some() {
             overlay.approx_bytes
         } else {
-            overlay.approx_bytes.saturating_add(overlay.raw.approx_bytes)
+            overlay
+                .approx_bytes
+                .saturating_add(overlay.raw.approx_bytes)
         };
         if let Some(oc) = &self.overlay_cache {
             oc.lock()

@@ -43,14 +43,7 @@ pub fn calc_cos_angle_scaled(
 /// Bit-exact `cos_angle` matching `brouter_util::calc_angle` while skipping the unused
 /// `sinp`/quadrant/4-term polynomial when only `cos_angle` is needed.
 #[inline]
-pub fn calc_cos_angle(
-    lon0: i32,
-    lat0: i32,
-    lon1: i32,
-    lat1: i32,
-    lon2: i32,
-    lat2: i32,
-) -> f64 {
+pub fn calc_cos_angle(lon0: i32, lat0: i32, lon1: i32, lat1: i32, lon2: i32, lat2: i32) -> f64 {
     let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
     calc_cos_angle_scaled(lon0, lat0, lon1, lat1, lon2, lat2, lon2m, lat2m)
 }
@@ -110,8 +103,8 @@ fn std_section_step(
         *ehbd -= reduce;
         let mut ele_cost = 0.0f32;
         if wp.downhill_cost_div > 0 {
-            ele_cost +=
-                (reduce as f32).min(dist_f * wp.downhill_max_slope_10k) / wp.downhill_cost_div as f32;
+            ele_cost += (reduce as f32).min(dist_f * wp.downhill_max_slope_10k)
+                / wp.downhill_cost_div as f32;
         }
         if wp.downhill_max_slope_div > 0 {
             ele_cost += (0.0f32).max(reduce as f32 - dist_f * wp.downhill_max_slope_10k)
@@ -537,7 +530,8 @@ pub fn advance_std(
                         lat0 = lat1 - (1000.0 * dir.cos() / lat2m) as i32;
                     }
                     let [lon2m, lat2m] = src_tile.raw.meter_scales(lat1);
-                    let ca = calc_cos_angle_scaled(lon0, lat0, lon1, lat1, lon2, lat2, lon2m, lat2m);
+                    let ca =
+                        calc_cos_angle_scaled(lon0, lat0, lon1, lat1, lon2, lat2, lon2m, lat2m);
                     let cx = crossing_extra_turncost(
                         &ctx.config,
                         src_crossing_class,

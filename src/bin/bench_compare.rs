@@ -19,7 +19,10 @@ use brouter_util::RawCoord;
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "bench_compare", about = "Compare brouter-core vs brouter-fast latency and parity")]
+#[command(
+    name = "bench_compare",
+    about = "Compare brouter-core vs brouter-fast latency and parity"
+)]
 struct Args {
     #[arg(long, default_value = "segments-full")]
     segments: PathBuf,
@@ -83,27 +86,135 @@ impl BenchCase {
 fn all_cases() -> Vec<BenchCase> {
     let mut cases = vec![
         // Short urban (2-6 km)
-        BenchCase::basic("frankfurt_city_3km", "short", "8.6821,50.1109|8.6512,50.1155", "trekking", true),
-        BenchCase::basic("munich_city_3km", "short", "11.5755,48.1372|11.5400,48.1490", "trekking", true),
-        BenchCase::basic("zurich_city_3km", "short", "8.5417,47.3769|8.5170,47.3905", "trekking", true),
-        BenchCase::basic("cologne_city_3km", "short", "6.9570,50.9375|6.9250,50.9350", "fastbike", true),
+        BenchCase::basic(
+            "frankfurt_city_3km",
+            "short",
+            "8.6821,50.1109|8.6512,50.1155",
+            "trekking",
+            true,
+        ),
+        BenchCase::basic(
+            "munich_city_3km",
+            "short",
+            "11.5755,48.1372|11.5400,48.1490",
+            "trekking",
+            true,
+        ),
+        BenchCase::basic(
+            "zurich_city_3km",
+            "short",
+            "8.5417,47.3769|8.5170,47.3905",
+            "trekking",
+            true,
+        ),
+        BenchCase::basic(
+            "cologne_city_3km",
+            "short",
+            "6.9570,50.9375|6.9250,50.9350",
+            "fastbike",
+            true,
+        ),
         // Medium regional & hilly (20-55 km)
-        BenchCase::basic("frankfurt_wiesbaden_35km", "medium", "8.6821,50.1109|8.2398,50.0782", "trekking", true),
-        BenchCase::basic("munich_starnberg_25km", "medium", "11.5755,48.1372|11.3404,47.9972", "fastbike", true),
-        BenchCase::basic("zurich_winterthur_25km", "medium", "8.5417,47.3769|8.7241,47.4988", "trekking", true),
-        BenchCase::basic("freiburg_titisee_35km_mtb", "medium", "7.8421,47.9990|8.1558,47.9022", "mtb", true),
+        BenchCase::basic(
+            "frankfurt_wiesbaden_35km",
+            "medium",
+            "8.6821,50.1109|8.2398,50.0782",
+            "trekking",
+            true,
+        ),
+        BenchCase::basic(
+            "munich_starnberg_25km",
+            "medium",
+            "11.5755,48.1372|11.3404,47.9972",
+            "fastbike",
+            true,
+        ),
+        BenchCase::basic(
+            "zurich_winterthur_25km",
+            "medium",
+            "8.5417,47.3769|8.7241,47.4988",
+            "trekking",
+            true,
+        ),
+        BenchCase::basic(
+            "freiburg_titisee_35km_mtb",
+            "medium",
+            "7.8421,47.9990|8.1558,47.9022",
+            "mtb",
+            true,
+        ),
         // Long & cross-tile (120-230 km)
-        BenchCase::basic("frankfurt_cologne_180km", "long", "8.6821,50.1109|6.9570,50.9375", "fastbike", true),
-        BenchCase::basic("frankfurt_nuremberg_220km_car", "long", "8.6821,50.1109|11.0767,49.4521", "car-vario", true),
-        BenchCase::basic("munich_innsbruck_alps_140km", "long", "11.5755,48.1372|11.3928,47.2692", "trekking", true),
-        BenchCase::basic("zurich_interlaken_120km", "long", "8.5417,47.3769|7.8632,46.6863", "trekking", true),
-        BenchCase::basic("basel_strasbourg_130km", "long", "7.5886,47.5596|7.7521,48.5734", "fastbike", true),
+        BenchCase::basic(
+            "frankfurt_cologne_180km",
+            "long",
+            "8.6821,50.1109|6.9570,50.9375",
+            "fastbike",
+            true,
+        ),
+        BenchCase::basic(
+            "frankfurt_nuremberg_220km_car",
+            "long",
+            "8.6821,50.1109|11.0767,49.4521",
+            "car-vario",
+            true,
+        ),
+        BenchCase::basic(
+            "munich_innsbruck_alps_140km",
+            "long",
+            "11.5755,48.1372|11.3928,47.2692",
+            "trekking",
+            true,
+        ),
+        BenchCase::basic(
+            "zurich_interlaken_120km",
+            "long",
+            "8.5417,47.3769|7.8632,46.6863",
+            "trekking",
+            true,
+        ),
+        BenchCase::basic(
+            "basel_strasbourg_130km",
+            "long",
+            "7.5886,47.5596|7.7521,48.5734",
+            "fastbike",
+            true,
+        ),
         // Multi-profile corridor
-        BenchCase::basic("profile_gravel", "profile", "8.6821,50.1109|8.9169,50.1328", "gravel", false),
-        BenchCase::basic("profile_shortest", "profile", "8.6821,50.1109|8.9169,50.1328", "shortest", false),
-        BenchCase::basic("profile_hiking_mtn", "profile", "7.8421,47.9990|7.9100,47.9750", "hiking-mountain", false),
-        BenchCase::basic("profile_velomobil", "profile", "8.6821,50.1109|8.9169,50.1328", "vm-forum-velomobil-schnell", false),
-        BenchCase::basic("profile_car_nocost", "profile", "8.6821,50.1109|8.9169,50.1328", "car-vario-nocost", false),
+        BenchCase::basic(
+            "profile_gravel",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "gravel",
+            false,
+        ),
+        BenchCase::basic(
+            "profile_shortest",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "shortest",
+            false,
+        ),
+        BenchCase::basic(
+            "profile_hiking_mtn",
+            "profile",
+            "7.8421,47.9990|7.9100,47.9750",
+            "hiking-mountain",
+            false,
+        ),
+        BenchCase::basic(
+            "profile_velomobil",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "vm-forum-velomobil-schnell",
+            false,
+        ),
+        BenchCase::basic(
+            "profile_car_nocost",
+            "profile",
+            "8.6821,50.1109|8.9169,50.1328",
+            "car-vario-nocost",
+            false,
+        ),
     ];
 
     // Feature parity cases
@@ -230,12 +341,20 @@ fn build_request(case: &BenchCase) -> RoutingRequest {
         ));
     }
     if let Some(pts) = case.nogo_poly {
-        let coords = pts.iter().map(|&(lo, la)| RawCoord::from_lon_lat(lo, la)).collect();
-        req.nogos.push(NogoArea::polygon("nogo_p", coords, true, None));
+        let coords = pts
+            .iter()
+            .map(|&(lo, la)| RawCoord::from_lon_lat(lo, la))
+            .collect();
+        req.nogos
+            .push(NogoArea::polygon("nogo_p", coords, true, None));
     }
     if let Some(pts) = case.nogo_polyline {
-        let coords = pts.iter().map(|&(lo, la)| RawCoord::from_lon_lat(lo, la)).collect();
-        req.nogos.push(NogoArea::polygon("nogo_l", coords, false, None));
+        let coords = pts
+            .iter()
+            .map(|&(lo, la)| RawCoord::from_lon_lat(lo, la))
+            .collect();
+        req.nogos
+            .push(NogoArea::polygon("nogo_l", coords, false, None));
     }
     req
 }
@@ -255,8 +374,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 fn main() {
     let args = Args::parse();
     let lookups = Arc::new(
-        LookupMetadata::from_file(args.profiles.join("lookups.dat"))
-            .expect("load lookups.dat"),
+        LookupMetadata::from_file(args.profiles.join("lookups.dat")).expect("load lookups.dat"),
     );
 
     let core_source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::new(&args.segments));
@@ -339,16 +457,13 @@ fn main() {
             Arc::new(FileSegmentSource::new(&args.segments).with_tile_cache_bytes(0));
         let cold_rd5 = FastRd5Store::new(cold_src, lookups.lookup_version);
         let cold_store = Arc::new(FastTileStore::uncached(cold_rd5));
-        let cold_engine = FastRoutingEngine::with_store_and_compiled(
-            cold_store,
-            Arc::clone(&fast_prof),
-            pid,
-        )
-        .with_policy(if args.compat {
-            SearchPolicy::ExactCompat
-        } else {
-            SearchPolicy::Fast
-        });
+        let cold_engine =
+            FastRoutingEngine::with_store_and_compiled(cold_store, Arc::clone(&fast_prof), pid)
+                .with_policy(if args.compat {
+                    SearchPolicy::ExactCompat
+                } else {
+                    SearchPolicy::Fast
+                });
         let t0 = Instant::now();
         let fast_out = cold_engine.route(&req).expect("fast cold route");
         let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;

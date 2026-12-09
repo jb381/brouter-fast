@@ -26,7 +26,9 @@ impl Drop for ActiveQueryGuard {
     }
 }
 
-use brouter_core::config::{EngineMode, RoutingConfig, RoutingRequest, SearchContext, WaypointInput};
+use brouter_core::config::{
+    EngineMode, RoutingConfig, RoutingRequest, SearchContext, WaypointInput,
+};
 use brouter_core::engine::{PointInfo, RouteOutput};
 use brouter_core::error::{Result, RoutingError};
 use brouter_core::format::{format_track, format_waypoints_geojson, format_waypoints_gpx};
@@ -742,9 +744,7 @@ impl FastRoutingEngine {
             )?;
         }
 
-        if !ok
-            && let Some(missing) = matched.iter().find(|m| m.crosspoint.is_none())
-        {
+        if !ok && let Some(missing) = matched.iter().find(|m| m.crosspoint.is_none()) {
             return Err(RoutingError::WaypointNotMapped(missing.name.clone()));
         }
         Ok(matched)
@@ -805,14 +805,16 @@ impl FastRoutingEngine {
         // - Long legs (>= 25 km): Stage 1 greedy bidirectional guide pass (using the profile's
         //   `pass1_coefficient`) + Stage 2 corridor-pruned Bidirectional A* (accelerating both
         //   cold and warm queries without offline preprocessing or route caching).
-        if self.policy == SearchPolicy::Fast && p2 >= 0.0 && !is_kin_nocost {
+        if self.policy == SearchPolicy::Fast && p2 >= 0.0 {
             let _active_guard = ActiveQueryGuard::enter();
             let alt_ref = if ref_track.is_none() {
                 self.index.as_deref().and_then(|idx| idx.alt.as_deref())
             } else {
                 None
             };
-            let h_scale = if certified_min_cf > 0.0 {
+            let h_scale = if is_kin_nocost {
+                0.95
+            } else if certified_min_cf > 0.0 {
                 (certified_min_cf * 1.12).min(1.12)
             } else if self.fkm.is_some() {
                 1.12
@@ -837,11 +839,12 @@ impl FastRoutingEngine {
                     (start_wp.node1, start_wp.node2, end_wp.node1, end_wp.node2)
             {
                 let t_mld = telemetry.is_some().then(std::time::Instant::now);
-                let mld_res = mld.query_corridor(
+                let mld_res = mld.query_corridor_for_model(
                     [sn1, sn2],
                     [en1, en2],
                     &ctx.active_nogos,
                     ctx.inverse_direction,
+                    self.fkm.is_some(),
                 );
                 if let (Some(t0), Some(tel)) = (t_mld, telemetry.as_deref_mut()) {
                     tel.s1_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -858,63 +861,174 @@ impl FastRoutingEngine {
                 let orig_timeout = ctx.config.timeout_ms;
                 let leg_clock_start = self.now_ms.as_ref().map(|f| f());
                 let leg_wall_start = std::time::Instant::now();
-                let corridor = mld_res.corridor_cells;
-                let corridor_preloaded = graph
-                    .attach_corridor(&corridor, &mut scratch.io_buf, eval_scratch)
-                    .unwrap_or(false);
-                let s2_cfg = BidirConfig {
-                    h_scale,
-                    greedy_guide: false,
-                    initial_upper_bound: None,
-                    allowed_tiles: Some(&corridor),
-                    fast_lane: FastLane::default(),
-                    corridor_preloaded,
-                    parallel_stage2: corridor_preloaded
-                        && corridor.len() >= 32
-                        && ActiveQueryGuard::low_concurrency(),
-                    alt: alt_ref,
-                };
-                let t_s2 = telemetry.is_some().then(std::time::Instant::now);
-                let s2_out = match &self.fkm {
-                    None => run_bidir_astar_std_configured(
-                        start_wp,
-                        end_wp,
-                        s2_cfg,
-                        ref_track,
-                        ctx,
-                        graph,
-                        &self.profile,
-                        scratch,
-                        &mut bwd_scratch,
-                        eval_scratch,
-                        island_pairs,
-                        &self.cancel,
-                        self.now_ms.as_ref(),
-                    ),
-                    Some(fkm) => run_bidir_astar_kin_configured(
-                        start_wp,
-                        end_wp,
-                        s2_cfg,
-                        ref_track,
-                        fkm,
-                        ctx,
-                        graph,
-                        &self.profile,
-                        scratch,
-                        &mut bwd_scratch,
-                        eval_scratch,
-                        island_pairs,
-                        &self.cancel,
-                        self.now_ms.as_ref(),
-                    ),
-                };
-                if let (Some(t0), Some(tel)) = (t_s2, telemetry.as_deref_mut()) {
-                    tel.s2_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                    tel.s2_pops += scratch.last_settled_pops + bwd_scratch.last_settled_pops;
-                    tel.s2_tiles = graph.tiles.len();
+
+                // Certified narrow-first MLD fast path: when ALT supplies a certified lower bound
+                // close to the #1 MLD scalar cost and Phase 2 widened the corridor significantly,
+                // try the tight primary corridor first; if its verified cost is within 0.5% of the
+                // certified lower bound, accept immediately without loading the widened tiles.
+                let cert_lb = alt_ref
+                    .filter(|a| {
+                        a.certified
+                            && !ctx.inverse_direction
+                            && a.num_cells > 0
+                            && ctx
+                                .active_nogos
+                                .iter()
+                                .all(|n| n.weight.is_none_or(|w| w >= 0.0 && w.is_finite()))
+                    })
+                    .and_then(|a| {
+                        let (sn1, sn2, en1, en2) = (
+                            start_wp.node1?,
+                            start_wp.node2?,
+                            end_wp.node1?,
+                            end_wp.node2?,
+                        );
+                        let leg = a.prepare_leg([sn1, sn2], [en1, en2]);
+                        let lb = a
+                            .lb_to_end(&leg, start_cp)
+                            .max(a.lb_from_start(&leg, end_cp));
+                        (lb > 0).then_some(lb)
+                    });
+                let mut narrow_guide: Option<GuidePath> = None;
+                let mut certified_hit = false;
+                if let Some(lb) = cert_lb
+                    && mld_res.primary_corridor.len() + 48 < mld_res.corridor_cells.len()
+                    && mld_res.scalar_cost <= (f64::from(lb) * 1.06) as u64
+                {
+                    let primary = &mld_res.primary_corridor;
+                    let preloaded = graph
+                        .attach_corridor(primary, &mut scratch.io_buf, eval_scratch)
+                        .unwrap_or(false);
+                    let narrow_cfg = BidirConfig {
+                        h_scale,
+                        greedy_guide: false,
+                        initial_upper_bound: None,
+                        allowed_tiles: Some(primary),
+                        fast_lane: FastLane::default(),
+                        corridor_preloaded: preloaded,
+                        parallel_stage2: preloaded
+                            && primary.len() >= 32
+                            && ActiveQueryGuard::low_concurrency(),
+                        alt: alt_ref,
+                    };
+                    let t_s2 = telemetry.is_some().then(std::time::Instant::now);
+                    let narrow_out = match &self.fkm {
+                        None => run_bidir_astar_std_configured(
+                            start_wp,
+                            end_wp,
+                            narrow_cfg,
+                            ref_track,
+                            ctx,
+                            graph,
+                            &self.profile,
+                            scratch,
+                            &mut bwd_scratch,
+                            eval_scratch,
+                            island_pairs,
+                            &self.cancel,
+                            self.now_ms.as_ref(),
+                        ),
+                        Some(fkm) => run_bidir_astar_kin_configured(
+                            start_wp,
+                            end_wp,
+                            narrow_cfg,
+                            ref_track,
+                            fkm,
+                            ctx,
+                            graph,
+                            &self.profile,
+                            scratch,
+                            &mut bwd_scratch,
+                            eval_scratch,
+                            island_pairs,
+                            &self.cancel,
+                            self.now_ms.as_ref(),
+                        ),
+                    };
+                    if let (Some(t0), Some(tel)) = (t_s2, telemetry.as_deref_mut()) {
+                        tel.s2_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        tel.s2_pops += scratch.last_settled_pops + bwd_scratch.last_settled_pops;
+                        tel.s2_tiles = graph.tiles.len();
+                    }
+                    if let Ok(AstarOutcome::Found(g)) = narrow_out {
+                        if f64::from(g.total_cost) <= f64::from(lb) * 1.005 {
+                            certified_hit = true;
+                        }
+                        narrow_guide = Some(g);
+                    }
                 }
+
+                let s2_out = if certified_hit {
+                    Ok(AstarOutcome::Found(narrow_guide.take().unwrap()))
+                } else {
+                    let corridor = mld_res.corridor_cells;
+                    let corridor_preloaded = graph
+                        .attach_corridor(&corridor, &mut scratch.io_buf, eval_scratch)
+                        .unwrap_or(false);
+                    let s2_cfg = BidirConfig {
+                        h_scale,
+                        greedy_guide: false,
+                        initial_upper_bound: narrow_guide.as_ref().map(|g| g.total_cost),
+                        allowed_tiles: Some(&corridor),
+                        fast_lane: FastLane::default(),
+                        corridor_preloaded,
+                        parallel_stage2: corridor_preloaded
+                            && corridor.len() >= 32
+                            && ActiveQueryGuard::low_concurrency(),
+                        alt: alt_ref,
+                    };
+                    let t_s2 = telemetry.is_some().then(std::time::Instant::now);
+                    let out = match &self.fkm {
+                        None => run_bidir_astar_std_configured(
+                            start_wp,
+                            end_wp,
+                            s2_cfg,
+                            ref_track,
+                            ctx,
+                            graph,
+                            &self.profile,
+                            scratch,
+                            &mut bwd_scratch,
+                            eval_scratch,
+                            island_pairs,
+                            &self.cancel,
+                            self.now_ms.as_ref(),
+                        ),
+                        Some(fkm) => run_bidir_astar_kin_configured(
+                            start_wp,
+                            end_wp,
+                            s2_cfg,
+                            ref_track,
+                            fkm,
+                            ctx,
+                            graph,
+                            &self.profile,
+                            scratch,
+                            &mut bwd_scratch,
+                            eval_scratch,
+                            island_pairs,
+                            &self.cancel,
+                            self.now_ms.as_ref(),
+                        ),
+                    };
+                    if let (Some(t0), Some(tel)) = (t_s2, telemetry.as_deref_mut()) {
+                        tel.s2_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        tel.s2_pops += scratch.last_settled_pops + bwd_scratch.last_settled_pops;
+                        tel.s2_tiles = graph.tiles.len();
+                    }
+                    out
+                };
                 match s2_out {
-                    Ok(AstarOutcome::Found(g)) => Ok(AstarOutcome::Found(g)),
+                    Ok(AstarOutcome::Found(g)) => {
+                        let best = match narrow_guide {
+                            Some(ng) if ng.total_cost < g.total_cost => ng,
+                            _ => g,
+                        };
+                        Ok(AstarOutcome::Found(best))
+                    }
+                    Ok(AstarOutcome::NotFound) if narrow_guide.is_some() => {
+                        Ok(AstarOutcome::Found(narrow_guide.unwrap()))
+                    }
                     Err(e) => Err(e),
                     Ok(_) => {
                         // Discard any speculative island state and share remaining timeout on fallback.
@@ -1222,7 +1336,8 @@ impl FastRoutingEngine {
                         ctx.config.timeout_ms = orig_timeout;
                         if let (Some(t0), Some(tel)) = (t_s2, telemetry.as_deref_mut()) {
                             tel.s2_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                            tel.s2_pops += scratch.last_settled_pops + bwd_scratch.last_settled_pops;
+                            tel.s2_pops +=
+                                scratch.last_settled_pops + bwd_scratch.last_settled_pops;
                             tel.s2_tiles = graph.tiles.len();
                         }
                         match s2_out {
@@ -1290,7 +1405,9 @@ impl FastRoutingEngine {
             let outcome = winning_res?;
             let winning = match outcome {
                 AstarOutcome::Found(g) => g,
-                AstarOutcome::Island => return Err(RoutingError::NoTrackFound("__ISLAND__".into())),
+                AstarOutcome::Island => {
+                    return Err(RoutingError::NoTrackFound("__ISLAND__".into()));
+                }
                 AstarOutcome::NotFound | AstarOutcome::NodeLimitReached => {
                     return Err(RoutingError::NoTrackFound("bidir".into()));
                 }
@@ -1331,7 +1448,9 @@ impl FastRoutingEngine {
                 island_pairs,
             )? {
                 AstarOutcome::Found(g) => guide = Some(g),
-                AstarOutcome::Island => return Err(RoutingError::NoTrackFound("__ISLAND__".into())),
+                AstarOutcome::Island => {
+                    return Err(RoutingError::NoTrackFound("__ISLAND__".into()));
+                }
                 AstarOutcome::NotFound | AstarOutcome::NodeLimitReached => {
                     return Err(RoutingError::NoTrackFound("pass 0".into()));
                 }
@@ -1369,7 +1488,9 @@ impl FastRoutingEngine {
                 island_pairs,
             )? {
                 AstarOutcome::Found(g) => guide = Some(g),
-                AstarOutcome::Island => return Err(RoutingError::NoTrackFound("__ISLAND__".into())),
+                AstarOutcome::Island => {
+                    return Err(RoutingError::NoTrackFound("__ISLAND__".into()));
+                }
                 AstarOutcome::NotFound | AstarOutcome::NodeLimitReached => {
                     return Err(RoutingError::NoTrackFound("pass 1".into()));
                 }

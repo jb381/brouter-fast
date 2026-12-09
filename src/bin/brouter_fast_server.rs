@@ -1,23 +1,33 @@
-//! Lightweight multi-threaded HTTP server for `brouter-fast`, CLI-compatible with
-//! `brouter serve` and `scripts/bench_vs_java.py` (`GET /brouter?...`).
+//! Multi-threaded HTTP/1.1 server for `brouter-fast`, compatible with upstream BRouter's
+//! `/brouter` and `/brouter/profile` endpoints plus `GET /health` and `.rd5` hot-reload.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brouter_core::{
-    NogoArea, OutputFormat, RoutingRequest, TurnInstructionMode, WaypointInput,
-};
+use brouter_core::{NogoArea, OutputFormat, RoutingRequest, TurnInstructionMode, WaypointInput};
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_fast::{
-    CompiledFastProfile, EvalScratch, FastRd5Store, FastRoutingEngine, FastTileStore,
+    CompiledFastProfile, EvalScratch, FastRd5Store, FastRoutingEngine, FastTileStore, RoutingIndex,
     SearchPolicy, SearchScratch, alloc_profile_cache_id,
 };
 use brouter_mapaccess::{FileSegmentSource, SegmentSource};
 use brouter_util::RawCoord;
 use clap::{Parser, Subcommand};
+
+const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_BODY_BYTES: usize = 512 * 1024;
+const MAX_KEEP_ALIVE_REQS: usize = 64;
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+const INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const HOT_RELOAD_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(name = "brouter_fast_server", about = "HTTP server for brouter-fast")]
@@ -48,30 +58,207 @@ enum Command {
         /// Optional directory containing prebuilt `<profile>.bfidx` acceleration indexes (ALT + MLD)
         #[arg(long)]
         index_dir: Option<PathBuf>,
+        /// Byte budget (MiB) for cached decoded profile-independent raw tiles
+        #[arg(long, default_value_t = 96)]
+        raw_cache_mb: usize,
+        /// Byte budget (MiB) for cached compiled per-profile CSR overlays
+        #[arg(long, default_value_t = 256)]
+        overlay_cache_mb: usize,
+        /// Maximum number of `.bfidx` profile indexes kept resident simultaneously (LRU)
+        #[arg(long, default_value_t = 6)]
+        max_indexes: usize,
     },
 }
 
-type ProfileCache = HashMap<String, (std::time::SystemTime, Arc<CompiledFastProfile>, u64)>;
-type LoadedProfile = (Arc<CompiledFastProfile>, u64, Option<Arc<brouter_fast::RoutingIndex>>);
+type ProfileCache = HashMap<String, (SystemTime, Arc<CompiledFastProfile>, u64)>;
+type LoadedProfile = (Arc<CompiledFastProfile>, u64, Option<Arc<RoutingIndex>>);
+
+struct IndexLru {
+    cap: usize,
+    tick: u64,
+    entries: HashMap<String, (u64, Option<Arc<RoutingIndex>>)>,
+}
+
+impl IndexLru {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get_or_load(
+        &mut self,
+        name: &str,
+        idx_dir: &Path,
+        expected: &brouter_fast::IndexFingerprint,
+    ) -> Option<Arc<RoutingIndex>> {
+        self.tick += 1;
+        let now = self.tick;
+        if let Some((used, val)) = self.entries.get_mut(name) {
+            *used = now;
+            return val.as_ref().filter(|i| i.matches(expected)).cloned();
+        }
+        let path = idx_dir.join(format!("{name}.bfidx"));
+        let loaded = RoutingIndex::load(&path).ok().map(Arc::new);
+        if loaded.is_some() {
+            while self.resident_count() >= self.cap {
+                let victim = self
+                    .entries
+                    .iter()
+                    .filter(|(_, (_, v))| v.is_some())
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(k, _)| k.clone());
+                match victim {
+                    Some(k) => {
+                        self.entries.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+        let ret = loaded.as_ref().filter(|i| i.matches(expected)).cloned();
+        self.entries.insert(name.to_owned(), (now, loaded));
+        ret
+    }
+
+    fn resident_count(&self) -> usize {
+        self.entries.values().filter(|(_, v)| v.is_some()).count()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+struct StoreSlot {
+    store: Arc<FastTileStore>,
+    segments_hash: Option<u64>,
+    last_checked: Instant,
+}
 
 struct ServerState {
+    segments_dir: PathBuf,
     profiles_dir: PathBuf,
+    custom_profiles_dir: Option<PathBuf>,
     index_dir: Option<PathBuf>,
-    segments_hash: Option<u64>,
+    raw_cache_bytes: usize,
+    overlay_cache_bytes: usize,
     lookups: Arc<LookupMetadata>,
-    store: Arc<FastTileStore>,
+    store_slot: parking_lot::Mutex<StoreSlot>,
     profiles: parking_lot::Mutex<ProfileCache>,
-    indexes: parking_lot::Mutex<HashMap<String, Option<Arc<brouter_fast::RoutingIndex>>>>,
+    custom_sources: parking_lot::Mutex<HashMap<String, (SystemTime, String)>>,
+    indexes: parking_lot::Mutex<IndexLru>,
+    next_custom_id: AtomicU64,
     timeout_ms: u64,
     policy: SearchPolicy,
 }
 
+fn is_safe_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn build_tile_store(
+    segments: &Path,
+    lookup_version: i16,
+    raw_bytes: usize,
+    overlay_bytes: usize,
+) -> Arc<FastTileStore> {
+    let source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::new(segments));
+    let rd5 = FastRd5Store::new(source, lookup_version);
+    Arc::new(FastTileStore::new(rd5, raw_bytes, overlay_bytes))
+}
+
 impl ServerState {
+    fn current_store_and_hash(&self) -> (Arc<FastTileStore>, Option<u64>) {
+        let mut slot = self.store_slot.lock();
+        if slot.last_checked.elapsed() >= HOT_RELOAD_CHECK_INTERVAL {
+            slot.last_checked = Instant::now();
+            let fresh_hash =
+                brouter_fast::index::scan::fingerprint_segments_dir(&self.segments_dir)
+                    .ok()
+                    .map(|(h, _, _)| h);
+            if fresh_hash != slot.segments_hash {
+                slot.store = build_tile_store(
+                    &self.segments_dir,
+                    self.lookups.lookup_version,
+                    self.raw_cache_bytes,
+                    self.overlay_cache_bytes,
+                );
+                slot.segments_hash = fresh_hash;
+                self.indexes.lock().clear();
+            }
+        }
+        (Arc::clone(&slot.store), slot.segments_hash)
+    }
+
+    fn save_custom_profile(&self, id_opt: Option<&str>, source: &str) -> Result<String, String> {
+        let id = match id_opt {
+            Some(existing) => {
+                if !existing.starts_with("custom_") || !is_safe_profile_name(existing) {
+                    return Err("invalid custom profile id".into());
+                }
+                existing.to_owned()
+            }
+            None => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let seq = self.next_custom_id.fetch_add(1, Ordering::Relaxed);
+                format!("custom_{ts}_{seq}")
+            }
+        };
+
+        // Compile immediately to validate syntax and lookups before storing.
+        let compiled = Arc::new(
+            CompiledProfile::compile(
+                &id,
+                source,
+                Arc::clone(&self.lookups),
+                &HashMap::new(),
+                false,
+            )
+            .map_err(|e| format!("profile compile error: {e}"))?,
+        );
+        let fast = Arc::new(CompiledFastProfile::compile(compiled));
+        let pid = alloc_profile_cache_id();
+        let now = SystemTime::now();
+
+        if let Some(dir) = &self.custom_profiles_dir {
+            std::fs::create_dir_all(dir).map_err(|e| format!("create custom_profiles dir: {e}"))?;
+            let path = dir.join(format!("{id}.brf"));
+            let tmp = dir.join(format!("{id}.brf.tmp"));
+            std::fs::write(&tmp, source.as_bytes())
+                .map_err(|e| format!("write custom profile: {e}"))?;
+            std::fs::rename(&tmp, &path).map_err(|e| format!("install custom profile: {e}"))?;
+        }
+        self.custom_sources
+            .lock()
+            .insert(id.clone(), (now, source.to_owned()));
+
+        let mut cache = self.profiles.lock();
+        cache.retain(|k, _| k != &id && !k.starts_with(&format!("{id};")));
+        cache.insert(id.clone(), (now, fast, pid));
+        Ok(id)
+    }
+
     fn get_profile(
         &self,
         name: &str,
         overrides: &HashMap<String, String>,
+        segments_hash: Option<u64>,
+        load_index: bool,
     ) -> Result<LoadedProfile, String> {
+        if !is_safe_profile_name(name) {
+            return Err(format!("invalid profile name '{name}'"));
+        }
         let mut key = name.to_owned();
         if !overrides.is_empty() {
             let mut pairs: Vec<(&String, &String)> = overrides.iter().collect();
@@ -83,41 +270,93 @@ impl ServerState {
                 key.push_str(v);
             }
         }
-        let path = self.profiles_dir.join(format!("{name}.brf"));
-        let mtime = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
 
-        let (fast, pid) = if let Some((cached_mtime, fast, pid)) = self.profiles.lock().get(&key)
-            && *cached_mtime == mtime
-        {
-            (Arc::clone(fast), *pid)
+        let is_custom = name.starts_with("custom_");
+        let (fast, pid) = if is_custom {
+            // Check in-memory custom profile first, then --custom-profiles directory.
+            let mem = self.custom_sources.lock().get(name).cloned();
+            if let Some((stamp, src)) = mem {
+                if let Some((cached_mtime, fast, pid)) = self.profiles.lock().get(&key)
+                    && *cached_mtime == stamp
+                {
+                    (Arc::clone(fast), *pid)
+                } else {
+                    let compiled = Arc::new(
+                        CompiledProfile::compile(
+                            name,
+                            &src,
+                            Arc::clone(&self.lookups),
+                            overrides,
+                            false,
+                        )
+                        .map_err(|e| format!("profile '{name}': {e}"))?,
+                    );
+                    let fast = Arc::new(CompiledFastProfile::compile(compiled));
+                    let pid = alloc_profile_cache_id();
+                    self.profiles
+                        .lock()
+                        .insert(key.clone(), (stamp, Arc::clone(&fast), pid));
+                    (fast, pid)
+                }
+            } else if let Some(dir) = &self.custom_profiles_dir {
+                let path = dir.join(format!("{name}.brf"));
+                let mtime = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .map_err(|e| format!("custom profile '{name}': {e}"))?;
+                if let Some((cached_mtime, fast, pid)) = self.profiles.lock().get(&key)
+                    && *cached_mtime == mtime
+                {
+                    (Arc::clone(fast), *pid)
+                } else {
+                    let compiled = Arc::new(
+                        CompiledProfile::from_file(&path, Arc::clone(&self.lookups), overrides)
+                            .map_err(|e| format!("profile '{name}': {e}"))?,
+                    );
+                    let fast = Arc::new(CompiledFastProfile::compile(compiled));
+                    let pid = alloc_profile_cache_id();
+                    self.profiles
+                        .lock()
+                        .insert(key.clone(), (mtime, Arc::clone(&fast), pid));
+                    (fast, pid)
+                }
+            } else {
+                return Err(format!("unknown custom profile '{name}'"));
+            }
         } else {
-            let compiled = Arc::new(
-                CompiledProfile::from_file(&path, Arc::clone(&self.lookups), overrides)
-                    .map_err(|e| format!("profile '{name}': {e}"))?,
-            );
-            let fast = Arc::new(CompiledFastProfile::compile(compiled));
-            let pid = alloc_profile_cache_id();
-            let mut cache = self.profiles.lock();
-            cache.insert(key.clone(), (mtime, Arc::clone(&fast), pid));
-            (fast, pid)
+            let path = self.profiles_dir.join(format!("{name}.brf"));
+            let mtime = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+
+            if let Some((cached_mtime, fast, pid)) = self.profiles.lock().get(&key)
+                && *cached_mtime == mtime
+            {
+                (Arc::clone(fast), *pid)
+            } else {
+                let compiled = Arc::new(
+                    CompiledProfile::from_file(&path, Arc::clone(&self.lookups), overrides)
+                        .map_err(|e| format!("profile '{name}': {e}"))?,
+                );
+                let fast = Arc::new(CompiledFastProfile::compile(compiled));
+                let pid = alloc_profile_cache_id();
+                self.profiles
+                    .lock()
+                    .insert(key.clone(), (mtime, Arc::clone(&fast), pid));
+                (fast, pid)
+            }
         };
 
-        let idx = if overrides.is_empty()
-            && let (Some(idx_dir), Some(seg_hash)) = (&self.index_dir, self.segments_hash)
+        let idx = if load_index
+            && !is_custom
+            && overrides.is_empty()
+            && let (Some(idx_dir), Some(seg_hash)) = (&self.index_dir, segments_hash)
         {
-            let mut idx_cache = self.indexes.lock();
             let expected = brouter_fast::IndexFingerprint::new(
                 self.lookups.lookup_version,
                 seg_hash,
                 brouter_fast::index::metric::fingerprint_profile(&fast),
             );
-            let entry = idx_cache.entry(name.to_owned()).or_insert_with(|| {
-                let p = idx_dir.join(format!("{name}.bfidx"));
-                brouter_fast::RoutingIndex::load(&p).ok().map(Arc::new)
-            });
-            entry.as_ref().filter(|i| i.matches(&expected)).cloned()
+            self.indexes.lock().get_or_load(name, idx_dir, &expected)
         } else {
             None
         };
@@ -239,48 +478,54 @@ fn build_request(
     {
         req.heading = Some(deg);
     }
-    if let Some(ew) = params.get("exportWaypoints") {
-        req.export_waypoints = ew == "1" || ew.eq_ignore_ascii_case("true");
-    }
 
     if let Some(nogos) = params.get("nogos") {
         for (i, part) in nogos.split('|').enumerate() {
-            let toks: Vec<&str> = part.split(',').filter(|s| !s.is_empty()).collect();
-            if toks.len() >= 3 {
-                let lon: f64 = toks[0].parse().map_err(|_| "bad nogo lon")?;
-                let lat: f64 = toks[1].parse().map_err(|_| "bad nogo lat")?;
-                let rad: f64 = toks[2].parse().map_err(|_| "bad nogo rad")?;
-                let weight = toks.get(3).and_then(|s| s.parse::<f64>().ok());
+            if part.is_empty() {
+                continue;
+            }
+            let nums: Vec<f64> = part
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if nums.len() >= 3 {
+                let w = nums.get(3).copied().filter(|w| *w >= 0.0);
                 req.nogos.push(NogoArea::circle(
                     format!("nogo{i}"),
-                    RawCoord::from_lon_lat(lon, lat),
-                    rad,
-                    weight,
+                    RawCoord::from_lon_lat(nums[0], nums[1]),
+                    nums[2],
+                    w,
                 ));
             }
         }
     }
-
-    for (key, closed) in [("polygons", true), ("polylines", false)] {
-        if let Some(raw) = params.get(key) {
-            for (i, part) in raw.split('|').enumerate() {
-                let toks: Vec<&str> = part.split(',').filter(|s| !s.is_empty()).collect();
-                if toks.len() < 4 {
+    for (param_name, closed) in [("polygons", true), ("polylines", false)] {
+        if let Some(val) = params.get(param_name) {
+            for (i, part) in val.split('|').enumerate() {
+                if part.is_empty() {
                     continue;
                 }
-                let (coord_toks, weight) = if toks.len() % 2 == 1 {
-                    (&toks[..toks.len() - 1], toks.last().and_then(|s| s.parse().ok()))
+                let nums: Vec<f64> = part
+                    .split(',')
+                    .filter_map(|s| s.trim().parse().ok())
+                    .collect();
+                let n_coords = nums.len() / 2;
+                let weight = if nums.len() % 2 == 1 {
+                    nums.last().copied().filter(|w| *w >= 0.0)
                 } else {
-                    (&toks[..], None)
+                    None
                 };
-                let mut coords = Vec::with_capacity(coord_toks.len() / 2);
-                for &[lon_s, lat_s] in coord_toks.as_chunks::<2>().0 {
-                    let lon: f64 = lon_s.parse().map_err(|_| "bad shape lon")?;
-                    let lat: f64 = lat_s.parse().map_err(|_| "bad shape lat")?;
-                    coords.push(RawCoord::from_lon_lat(lon, lat));
+                if n_coords >= 2 {
+                    let pts: Vec<RawCoord> = (0..n_coords)
+                        .map(|j| RawCoord::from_lon_lat(nums[j * 2], nums[j * 2 + 1]))
+                        .collect();
+                    req.nogos.push(NogoArea::polygon(
+                        format!("{param_name}{i}"),
+                        pts,
+                        closed,
+                        weight,
+                    ));
                 }
-                req.nogos
-                    .push(NogoArea::polygon(format!("{key}{i}"), coords, closed, weight));
             }
         }
     }
@@ -298,84 +543,315 @@ fn build_request(
     Ok((profile_name, overrides, req))
 }
 
-fn write_response(mut stream: TcpStream, status: &str, content_type: &str, body: &[u8]) {
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> Result<Option<String>, ()> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok([]) => {
+                return if buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+                };
+            }
+            Ok(b) => b,
+            Err(_) => return Err(()),
+        };
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos + 1 > max_bytes {
+                return Err(());
+            }
+            buf.extend_from_slice(&avail[..=pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if buf.len() + avail.len() > max_bytes {
+            return Err(());
+        }
+        buf.extend_from_slice(avail);
+        let len = avail.len();
+        reader.consume(len);
+    }
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+) -> bool {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
+    stream.write_all(header.as_bytes()).is_ok()
+        && stream.write_all(body).is_ok()
+        && stream.flush().is_ok()
 }
 
 fn handle_client(
-    stream: TcpStream,
+    mut stream: TcpStream,
     state: &ServerState,
     scratch: &mut SearchScratch,
     eval_scratch: &mut Option<EvalScratch>,
 ) {
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
-    let mut first_line = String::new();
-    if reader.read_line(&mut first_line).is_err() || first_line.is_empty() {
-        return;
-    }
-    // Drain request headers
-    let mut hdr = String::new();
-    loop {
-        hdr.clear();
-        match reader.read_line(&mut hdr) {
-            Ok(0) | Err(_) => break,
-            Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
-            Ok(_) => {}
+
+    for req_idx in 0..MAX_KEEP_ALIVE_REQS {
+        let read_timeout = if req_idx == 0 {
+            INITIAL_READ_TIMEOUT
+        } else {
+            KEEP_ALIVE_IDLE_TIMEOUT
+        };
+        let _ = reader.get_ref().set_read_timeout(Some(read_timeout));
+
+        let first_line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
+            Ok(Some(line)) if !line.trim().is_empty() => line,
+            Ok(_) => return,
+            Err(()) => {
+                let _ = write_response(
+                    &mut stream,
+                    "414 URI Too Long",
+                    "text/plain",
+                    b"request line too long or read error",
+                    false,
+                );
+                return;
+            }
+        };
+
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("HTTP/1.0");
+
+        let mut content_length: usize = 0;
+        let mut conn_header_close = false;
+        let mut conn_header_keep_alive = false;
+        let mut header_bytes = 0usize;
+        let mut header_count = 0usize;
+        loop {
+            let line = match read_bounded_line(&mut reader, MAX_HEADER_BYTES) {
+                Ok(Some(l)) => l,
+                _ => return,
+            };
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            header_count += 1;
+            header_bytes += line.len();
+            if header_count > MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
+                let _ = write_response(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "text/plain",
+                    b"headers too large",
+                    false,
+                );
+                return;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_length = v.parse().unwrap_or(0);
+                } else if k.eq_ignore_ascii_case("connection") {
+                    if v.eq_ignore_ascii_case("close") {
+                        conn_header_close = true;
+                    } else if v.eq_ignore_ascii_case("keep-alive") {
+                        conn_header_keep_alive = true;
+                    }
+                }
+            }
         }
-    }
 
-    let target = first_line.split_whitespace().nth(1).unwrap_or("");
-    let (path, qs) = target.split_once('?').unwrap_or((target, ""));
-    if path != "/brouter" {
-        write_response(stream, "404 Not Found", "text/plain", b"not found");
-        return;
-    }
-
-    let params = parse_query(qs);
-    let (profile_name, overrides, req) = match build_request(&params, state.timeout_ms) {
-        Ok(v) => v,
-        Err(msg) => {
-            write_response(stream, "400 Bad Request", "text/plain", msg.as_bytes());
+        if content_length > MAX_BODY_BYTES {
+            let _ = write_response(
+                &mut stream,
+                "413 Payload Too Large",
+                "text/plain",
+                b"request body exceeds 512 KiB limit",
+                false,
+            );
             return;
         }
-    };
-
-    let (fast_prof, pid, index_opt) = match state.get_profile(&profile_name, &overrides) {
-        Ok(p) => p,
-        Err(msg) => {
-            write_response(stream, "400 Bad Request", "text/plain", msg.as_bytes());
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 && reader.read_exact(&mut body).is_err() {
             return;
         }
-    };
 
-    let es = eval_scratch.get_or_insert_with(|| fast_prof.new_scratch());
-    let mut engine = FastRoutingEngine::with_store_and_compiled(
-        Arc::clone(&state.store),
-        fast_prof,
-        pid,
-    )
-    .with_policy(state.policy);
-    if let Some(idx) = index_opt {
-        engine = engine.with_index(idx);
-    }
+        let keep_alive = req_idx + 1 < MAX_KEEP_ALIVE_REQS
+            && !conn_header_close
+            && (version == "HTTP/1.1" || conn_header_keep_alive);
 
-    match engine.route_with_scratch(&req, scratch, es) {
-        Ok(out) => write_response(stream, "200 OK", out.mime_type, out.formatted.as_bytes()),
-        Err(err) => {
-            let msg = format!("routing error: {err}");
-            write_response(stream, "500 Internal Server Error", "text/plain", msg.as_bytes());
+        let (path, qs) = target.split_once('?').unwrap_or((target, ""));
+
+        if path == "/health" && method == "GET" {
+            let (store, _) = state.current_store_and_hash();
+            let stats = store.stats();
+            let loaded_indexes = state.indexes.lock().resident_count();
+            let json = format!(
+                "{{\"status\":\"ok\",\"raw_cache_bytes\":{},\"overlay_cache_bytes\":{},\"loaded_indexes\":{}}}",
+                stats.raw_bytes, stats.overlay_bytes, loaded_indexes
+            );
+            if !write_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                json.as_bytes(),
+                keep_alive,
+            ) || !keep_alive
+            {
+                return;
+            }
+            continue;
+        }
+
+        if method == "POST" && (path == "/brouter/profile" || path.starts_with("/brouter/profile/"))
+        {
+            let existing_id = path
+                .strip_prefix("/brouter/profile/")
+                .filter(|s| !s.is_empty());
+            let body_str = match std::str::from_utf8(&body) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        b"{\"error\":\"profile body must be valid UTF-8\"}",
+                        keep_alive,
+                    );
+                    if !keep_alive {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let ok = match state.save_custom_profile(existing_id, body_str) {
+                Ok(id) => {
+                    let resp = format!("{{\"profileid\":\"{id}\"}}");
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        resp.as_bytes(),
+                        keep_alive,
+                    )
+                }
+                Err(msg) => {
+                    let resp = serde_json::json!({ "error": msg }).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        resp.as_bytes(),
+                        keep_alive,
+                    )
+                }
+            };
+            if !ok || !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        if path != "/brouter" {
+            let ok = write_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain",
+                b"not found",
+                keep_alive,
+            );
+            if !ok || !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        let params = parse_query(qs);
+        let (profile_name, overrides, req) = match build_request(&params, state.timeout_ms) {
+            Ok(v) => v,
+            Err(msg) => {
+                let ok = write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    msg.as_bytes(),
+                    keep_alive,
+                );
+                if !ok || !keep_alive {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let (store, segments_hash) = state.current_store_and_hash();
+        let need_index = req.alternative_idx == 0
+            && req
+                .waypoints
+                .windows(2)
+                .any(|w| !w[1].is_direct && w[0].coord.distance_to(w[1].coord) >= 24_000.0);
+        let (fast_prof, pid, index_opt) =
+            match state.get_profile(&profile_name, &overrides, segments_hash, need_index) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let ok = write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        msg.as_bytes(),
+                        keep_alive,
+                    );
+                    if !ok || !keep_alive {
+                        return;
+                    }
+                    continue;
+                }
+            };
+
+        let es = eval_scratch.get_or_insert_with(|| fast_prof.new_scratch());
+        let mut engine = FastRoutingEngine::with_store_and_compiled(store, fast_prof, pid)
+            .with_policy(state.policy);
+        if let Some(idx) = index_opt {
+            engine = engine.with_index(idx);
+        }
+
+        let ok = match engine.route_with_scratch(&req, scratch, es) {
+            Ok(out) => write_response(
+                &mut stream,
+                "200 OK",
+                out.mime_type,
+                out.formatted.as_bytes(),
+                keep_alive,
+            ),
+            Err(err) => {
+                let msg = format!("routing error: {err}");
+                write_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain",
+                    msg.as_bytes(),
+                    keep_alive,
+                )
+            }
+        };
+        scratch.trim_after_query();
+        if !ok || !keep_alive {
+            return;
         }
     }
-    scratch.trim_after_query();
 }
 
 fn main() {
@@ -383,13 +859,16 @@ fn main() {
     let Command::Serve {
         segments,
         profiles,
-        custom_profiles: _,
+        custom_profiles,
         bind,
         threads,
         timeout_secs,
         no_mcp: _,
         exact_compat,
         index_dir,
+        raw_cache_mb,
+        overlay_cache_mb,
+        max_indexes,
     } = cli.cmd;
 
     let index_dir = index_dir.or_else(|| {
@@ -401,22 +880,35 @@ fn main() {
     let lookups = Arc::new(
         LookupMetadata::from_file(profiles.join("lookups.dat")).expect("load lookups.dat"),
     );
-    let segments_hash = index_dir
-        .as_ref()
-        .and_then(|_| brouter_fast::index::scan::fingerprint_segments_dir(&segments).ok())
+    let raw_cache_bytes = raw_cache_mb.saturating_mul(1024 * 1024);
+    let overlay_cache_bytes = overlay_cache_mb.saturating_mul(1024 * 1024);
+    let segments_hash = brouter_fast::index::scan::fingerprint_segments_dir(&segments)
+        .ok()
         .map(|(h, _, _)| h);
-    let source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::new(&segments));
-    let rd5 = FastRd5Store::new(source, lookups.lookup_version);
-    let store = Arc::new(FastTileStore::with_defaults(rd5));
+    let store = build_tile_store(
+        &segments,
+        lookups.lookup_version,
+        raw_cache_bytes,
+        overlay_cache_bytes,
+    );
 
     let state = Arc::new(ServerState {
+        segments_dir: segments,
         profiles_dir: profiles,
+        custom_profiles_dir: custom_profiles,
         index_dir,
-        segments_hash,
+        raw_cache_bytes,
+        overlay_cache_bytes,
         lookups,
-        store,
+        store_slot: parking_lot::Mutex::new(StoreSlot {
+            store,
+            segments_hash,
+            last_checked: Instant::now(),
+        }),
         profiles: parking_lot::Mutex::new(HashMap::new()),
-        indexes: parking_lot::Mutex::new(HashMap::new()),
+        custom_sources: parking_lot::Mutex::new(HashMap::new()),
+        indexes: parking_lot::Mutex::new(IndexLru::new(max_indexes)),
+        next_custom_id: AtomicU64::new(1),
         timeout_ms: timeout_secs.saturating_mul(1000),
         policy: if exact_compat {
             SearchPolicy::ExactCompat

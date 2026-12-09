@@ -13,9 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use alt::{ALT_CELL_DIVISOR, ALT_CELL_SIZE, AltIndex, LegAlt, NUM_LANDMARKS};
-pub use metric::{
-    IndexFingerprint, certified_std_arc_lb, guide_kin_arc_cost, guide_std_arc_cost,
-};
+pub use metric::{IndexFingerprint, certified_std_arc_lb, guide_kin_arc_cost, guide_std_arc_cost};
 pub use mld::{MldIndex, MldQueryResult};
 pub use scan::{SegmentInventory, TileJob, discover_segments};
 

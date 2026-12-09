@@ -115,7 +115,8 @@ impl ProfileOverlay {
 
         for tid in 1..n_way_tags {
             let pairs = raw.way_tags(tid as u16);
-            let (cid, bp) = profile.evaluate_way_tags_with_id(scratch, pairs, &mut foreign_way_outputs);
+            let (cid, bp) =
+                profile.evaluate_way_tags_with_id(scratch, pairs, &mut foreign_way_outputs);
             let prop_idx = if bp.access_type == AccessType::Forbidden {
                 0
             } else if cid != 0 && cid != u32::MAX && !uses_foreign {
@@ -148,7 +149,12 @@ impl ProfileOverlay {
             let mut nag = Vec::with_capacity(n_node_tags);
             no_nag.push(NodeEvalResult::default());
             nag.push(NodeEvalResult::default());
-            for (tid, &cc) in node_crossing_class.iter().enumerate().take(n_node_tags).skip(1) {
+            for (tid, &cc) in node_crossing_class
+                .iter()
+                .enumerate()
+                .take(n_node_tags)
+                .skip(1)
+            {
                 let pairs = raw.node_tags(tid as u16);
                 let (r0, r1) = profile.evaluate_node_tags_both_cached(scratch, pairs, cc);
                 no_nag.push(r0);
@@ -221,7 +227,11 @@ impl ProfileOverlay {
             }
             let u = link.n1 as usize;
             let v = link.n2 as usize;
-            let has_geom_flag = if link.geom_len > 0 { ADJ_FLAG_HAS_GEOM } else { 0 };
+            let has_geom_flag = if link.geom_len > 0 {
+                ADJ_FLAG_HAS_GEOM
+            } else {
+                0
+            };
             let fast_dist_m = if link.geom_len == 0 {
                 let c1 = raw.nodes[u].coord;
                 let c2 = raw.nodes[v].coord;
@@ -341,7 +351,8 @@ impl ProfileOverlay {
             + way_tag_to_prop.len() * 2
             + unique_way_props.len() * std::mem::size_of::<BiWayProps>()
             + foreign_way_outputs.len() * 4
-            + (node_props_no_nag.len() + node_props_nag.len()) * std::mem::size_of::<NodeEvalResult>()
+            + (node_props_no_nag.len() + node_props_nag.len())
+                * std::mem::size_of::<NodeEvalResult>()
             + node_crossing_class.len()
             + adj_offsets.len() * 4
             + adj_entries.len() * std::mem::size_of::<InternalAdjEntry>()

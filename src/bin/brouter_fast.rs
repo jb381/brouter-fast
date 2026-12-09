@@ -12,7 +12,11 @@ use brouter_mapaccess::{FileSegmentSource, SegmentSource};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "brouter-fast", version, about = "High-performance BRouter routing engine CLI")]
+#[command(
+    name = "brouter-fast",
+    version,
+    about = "High-performance BRouter routing engine CLI"
+)]
 struct Cli {
     /// Directory containing 5°×5° `.rd5` segment files
     #[arg(long)]

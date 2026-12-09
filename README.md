@@ -1,5 +1,7 @@
 # `brouter-fast`
 
+[![CI](https://github.com/jb381/brouter-fast/actions/workflows/ci.yml/badge.svg)](https://github.com/jb381/brouter-fast/actions/workflows/ci.yml)
+
 > **Status: Experimental Proof of Concept**
 >
 > `brouter-fast` is an experimental, ground-up Rust rewrite of the [BRouter](https://github.com/abrensch/brouter) routing engine built to explore how fast BRouter-compatible routing can run when redesigned around data-oriented layouts, bytecode profile evaluation, and bidirectional corridor search.
@@ -17,7 +19,8 @@ It supports:
 - Turn restrictions, circular/polyline/polygon no-go zones (hard and weighted soft penalties), alternative routes (`0..=3`), multi-via & direct beeline legs, voice hints, roundtrips, `GetElev`/`GetInfo`, `point_info`, and GPX / GeoJSON / KML / CSV output.
 - Zero route-answer caching — every speedup applies to arbitrary unseen origin/destination pairs.
 - `SearchPolicy::ExactCompat` fallback mode for legacy 2-pass exact queue compatibility.
-- Optional offline `.bfidx` acceleration indexes (Coarse ALT landmarks + experimental 3-level MLD/CRP overlay with dynamic nogo bypass).
+- Optional offline `.bfidx` acceleration indexes (Coarse ALT landmarks + 3-level MLD/CRP overlay with certified narrow-first corridor search and dynamic nogo bypass).
+- Multi-threaded HTTP/1.1 server (`brouter_fast_server`) with keep-alive connections, bounded request/body/timeout limits, `POST /brouter/profile` & `/brouter/profile/{id}` custom profile uploads, `GET /health`, configurable cache/index budgets, and automatic `.rd5` hot-reload.
 
 ---
 
@@ -31,39 +34,38 @@ Measured via `bench_vs_java.py` comparing `brouter_fast_server` against `brouter
 
 | Metric | Java BRouter 1.7.10 | `brouter-fast` (Default, Zero-Preproc) | `brouter-fast` (Opt-in ALT+MLD Index) |
 |---|---:|---:|---:|
-| **Cold Start** (launch → first HTTP 200) | `1,064.5 ms` (`111.9 MiB`) | **`46.3 ms`** (`13.3 MiB`) — **23.0× faster** | `354.5 ms` (`176.0 MiB`) — **2.3× faster** |
-| **Warm Latency (13 routes, geomean)** | `1.00×` (`30,521 ms` sum) | **16.18×** (`1,860 ms` sum; `4.88×–26.60×`) | **16.33×** (`2,343 ms` sum; `5.97×–29.97×`) |
-| **Cold First-Hit (32 routes, geomean)** | `1.00×` | **9.49×** (up to **27.39×**) | **8.02×** (up to **25.27×**) |
-| **Concurrent Throughput — 1 worker** | `2.3 req/s` | **`21.2 req/s`** (**9.40×**) | **`26.5 req/s`** (**11.72×**) |
-| **Concurrent Throughput — 4 workers** | `6.7 req/s` | **`69.2 req/s`** (**10.33×**) | **`87.0 req/s`** (**12.75×**) |
-| **Concurrent Throughput — 8 workers** | `5.7–6.3 req/s` (2 errs*) | **`70.4 req/s`** (**11.26×**, 0 errs) | **`87.0 req/s`** (**15.26×**, 0 errs) |
-| **Warm / Post-Load RSS** | `183–190 / 335–407 MiB` | `659.7 / 763.9 MiB` | `1,276.5 / 1,381.1 MiB` |
-| **Parity (32 real routes/profiles/features)** | Reference | 23 exact `0.0 m`, 2 lower cost, 5 `<= 0.41%`, 1 `+0.72%` (`profile_mtb`) | Same (23 exact, 2 lower, 5 `<= 0.41%`, 1 `+0.72%`) |
-
-<sub>*In the 8-worker stress run of the second pass, Java returned 2 HTTP errors under saturation while `brouter-fast` returned 0 errors across all runs.</sub>
+| **Cold Start** (launch → first HTTP 200) | `963.6–1,049.4 ms` (`105–113 MiB`) | **`43.8 ms`** (`13.3 MiB`) — **24.0× faster** | **`41.6 ms`** (`13.4 MiB`) — **23.2× faster** |
+| **Warm Latency (13 routes, geomean)** | `1.00×` (`30,019 ms` sum) | **16.58×** (`1,743 ms` sum; `7.98×–25.64×`) | **18.70×** (`1,475 ms` sum; `7.84×–35.87×`) |
+| **Cold First-Hit (32 routes, geomean)** | `1.00×` | **9.28×** (up to **25.81×**) | **8.49×** (up to **26.54×**) |
+| **Concurrent Throughput — 1 worker** | `2.3 req/s` | **`22.4 req/s`** (**9.83×**) | **`27.5 req/s`** (**12.13×**) |
+| **Concurrent Throughput — 4 workers** | `6.8–6.9 req/s` | **`71.9 req/s`** (**10.57×**) | **`87.5 req/s`** (**12.76×**) |
+| **Concurrent Throughput — 8 workers** | `5.6–6.3 req/s` | **`71.0 req/s`** (**11.32×**, 0 errs) | **`87.2 req/s`** (**15.58×**, 0 errs) |
+| **Idle / Warm / Post-Load RSS** | `105–113 / 189–191 / 338–388 MiB` | `13.3 / 687.5 / 747.6 MiB` | `13.4 / 1,225.5 / 1,336.4 MiB` |
+| **Cost Parity (32 real routes/profiles/features)** | Reference | **0 cases > 0.5%** (24 exact `0.0 m`, 2 lower cost, max **`+0.41%`**) | **0 cases > 0.5%** (24 exact `0.0 m`, 2 lower cost, max **`+0.20%`**) |
 
 #### Selected Per-Route Warm HTTP Latencies vs Java BRouter 1.7.10 (Median)
 
 | Route | Profile | Java 1.7.10 | `brouter-fast` Default | Speedup | `brouter-fast` ALT+MLD | Speedup |
 |---|---|---:|---:|---:|---:|---:|
-| Frankfurt city (3 km) | `trekking` | `129.3 ms` | **`6.5 ms`** | **20.0×** | `6.8 ms` | 20.1× |
-| Cologne city (3 km) | `fastbike` | `113.0 ms` | **`5.3 ms`** | **21.3×** | `5.7 ms` | 20.4× |
-| Munich → Starnberg (25 km) | `fastbike` | `1,069.9 ms` | **`40.2 ms`** | **26.6×** | `71.2 ms` | 15.4× |
-| Freiburg → Titisee (35 km) | `mtb` | `1,052.8 ms` | `98.4 ms` | 10.7× | **`74.0 ms`** | **19.7×** |
-| Basel → Strasbourg (130 km) | `fastbike` | `1,759.7 ms` | **`99.3 ms`** | **17.7×** | `118.4 ms` | 14.8× |
-| Munich → Innsbruck Alps (140 km) | `trekking` | `6,158.6 ms` | `356.8 ms` | 17.3× | **`312.8 ms`** | **20.0×** |
-| Zurich → Interlaken (120 km) | `trekking` | `7,306.2 ms` | `280.8 ms` | 26.0× | **`235.0 ms`** | **30.0×** |
-| Frankfurt → Cologne (180 km) | `fastbike` | `8,527.4 ms` | **`585.2 ms`** | **14.6×** | `1,145.1 ms` | 8.3× |
-| Frankfurt → Nuremberg (220 km) | `car-vario` | `2,288.7 ms` | `98.1 ms` | 23.3× | **`80.0 ms`** | **29.7×** |
+| Frankfurt city (3 km) | `trekking` | `125.7 ms` | **`6.3 ms`** | **19.9×** | `6.7 ms` | 18.7× |
+| Cologne city (3 km) | `fastbike` | `113.1 ms` | **`5.1 ms`** | **22.4×** | `5.1 ms` | 22.4× |
+| Munich → Starnberg (25 km) | `fastbike` | `770.2 ms` | **`40.0 ms`** | **19.3×** | `40.1 ms` | 19.1× |
+| Zurich → Winterthur (25 km) | `trekking` | `899.3 ms` | **`112.7 ms`** | **8.0×** | `115.0 ms` | 7.8× |
+| Freiburg → Titisee (35 km) | `mtb` | `1,055.4 ms` | `99.5 ms` | 10.6× | **`40.3 ms`** | **26.1×** |
+| Basel → Strasbourg (130 km) | `fastbike` | `1,767.9 ms` | **`98.5 ms`** | **18.0×** | `116.0 ms` | 15.5× |
+| Zurich → Interlaken (120 km) | `trekking` | `7,039.3 ms` | `274.6 ms` | 25.6× | **`231.7 ms`** | **30.5×** |
+| Munich → Innsbruck Alps (140 km) | `trekking` | `6,190.6 ms` | `351.7 ms` | 17.6× | **`310.8 ms`** | **20.0×** |
+| Frankfurt → Cologne (180 km) | `fastbike` | `8,670.8 ms` | `574.7 ms` | 15.1× | **`465.4 ms`** | **18.6×** |
+| Frankfurt → Nuremberg (220 km) | `car-vario` | `2,265.8 ms` | `96.3 ms` | 23.5× | **`64.1 ms`** | **35.9×** |
 
 ### 2. Head-to-Head vs `brouter-core` (In-Process Rust, `bench_suite --full --runs 3`)
 
-| Suite / Mode | Warm Geomean vs `brouter-core` | Warm Range (15 Speed Routes) | Cold Uncached Geomean (vs Warm Core) | Total Warm Time (15 Speed Routes) | Cost Parity (15 Speed Routes) |
+| Suite / Mode | Warm Geomean vs `brouter-core` | Warm Range (15 Speed Routes) | Cold Uncached Geomean (vs Warm Core) | Total Warm Time (15 Speed Routes) | Cost Parity |
 |---|---:|---:|---:|---:|---|
-| **Default (Zero Preprocessing)**, 38-case suite | **13.54×** | `5.91×` – **`35.5×`** (`380 km` car) | **5.86×** | `2,267.1 ms` | **0 diffs** (`<= 0.41%`; full 38-case: 26 exact, 2 lower, 9 `<= 0.41%`, 1 `profile_mtb` `+0.72%`) |
-| **Opt-in ALT+MLD Index**, 15 speed routes | **15.05×** | `5.95×` – **`46.2×`** (`380 km` car) | **7.20×** | `2,048.5 ms` | **0 diffs** (9 exact, 5 `<= 0.25%`, 1 lower cost) |
+| **Default (Zero Preprocessing)**, 38-case suite | **13.74×** | `6.01×` – **`41.21×`** (`380 km` car) | **5.75×** | `2,285.0 ms` | **0 diffs across all 38 cases** (27 exact, 2 lower, 9 `<= 0.41%`) |
+| **Opt-in ALT+MLD Index**, 15 speed routes | **15.77×** | `5.96×` – **`48.63×`** (`380 km` car) | **7.33×** | `1,984.5 ms` | **0 diffs across all 15 routes** (9 exact, 1 lower, 5 `<= 0.25%`) |
 
-In the extended 38-case default suite, the single slowest relative case is `profile_car_nocost` (`3.9×` warm, since `KinematicNoCostModel` uses the legacy 2-pass path).
+Notable profile cases in the 38-case default suite: `profile_mtb` matches `brouter-core` identically (`+0.00% EXACT`, `96.9 ms`, `11.5×`) and `profile_car_nocost` (`KinematicNoCostModel`) runs bidirectional A\* at `26.2 ms` (`7.6×`, `+0.00% EXACT`).
 
 ---
 
@@ -81,22 +83,22 @@ Upstream BRouter (and direct ports like `brouter-core`) spend the bulk of route 
 4. **Cache-Friendly Kernels & Two-Stage Corridor Bidirectional A\* (`src/search/`)**
    - **Data layout**: Branchless 4-ary packed `u64` min-heap (`FourAryHeap`), exact 64-byte `Copy` `StdLabel` / `KinLabel` states, compact 4-byte hot/cold dominance & stale-pop arrays (avoiding 64-byte cache misses on dominated/stale pops), L2-resident 1-bit closed bitsets with O(touched) dirty resets, and reusable scratch arenas with post-query capacity trimming.
    - **Graph pruning**: Zero-`raw.links`-touch fast path on straight internal edges, 2-core dead-end tree pruning, and post-pop degree-2 chain fast-forwarding.
-   - **Two-Stage Corridor Search (default, zero preprocessing)**: Short/regional legs (`< 25 km`) and alternatives run single-pass Bidirectional A\*. Long legs (`>= 25 km`) run a fast Stage-1 goal-directed Fast-Lane guide pass (with automatic unfiltered fallback) to extract a tight tile corridor + valid upper bound, followed by a preloaded, **lock-free 2-thread wave-synced parallel Stage-2** Bidirectional A\* refinement (automatically single-threaded under high server concurrency).
+   - **Two-Stage Corridor Search (default, zero preprocessing)**: Short/regional legs (`< 25 km`) and alternatives run single-pass Bidirectional A\* (including `KinematicNoCostModel` and classifier-aware meeting slack for non-certified profiles like `mtb`). Long legs (`>= 25 km`) run a fast Stage-1 goal-directed Fast-Lane guide pass (with automatic unfiltered fallback) to extract a tight tile corridor + valid upper bound, followed by a preloaded, **lock-free 2-thread wave-synced parallel Stage-2** Bidirectional A\* refinement (automatically single-threaded under high server concurrency).
    - **Cold prefetching**: Parallel waypoint and corridor tile prefetching (`prefetch_coords_parallel`, `prefetch_corridor_parallel`).
 5. **Linear Detail Replay (`src/replay.rs`)**
    - Replays the winning path in `O(path length)` directly over the already-attached `QueryGraph` to generate exact transfer points, `MessageData`, kinematic time/energy, and voice-hint off-track branches — completely eliminating Java BRouter's graph wipes and tile re-decoding.
 6. **Optional Precomputed `.bfidx` Indexes (`src/index/`)**
    - **Coarse ALT (`alt.rs`)**: 1/16° directed 16-landmark lower bounds (`~3 MiB/profile`, built in ~5–6 s on 6 cores), mathematically certified admissible for eligible `StdModel` profiles and gated per leg so Euclidean-tight legs incur zero overhead.
-   - **Experimental 3-Level MLD/CRP (`mld.rs`)**: Adaptive tile-portal overlay (`~26–38 MiB/profile`, built in ~11–18 s on 6 cores) with dynamic nogo dirty-cell bypass and distance-adaptive near-optimal slack corridor unpacking.
+   - **3-Level MLD/CRP (`mld.rs`)**: Adaptive tile-portal overlay (`~24–40 MiB/profile`, compact `u16`-target CSR matrices in RAM, built in ~12–19 s on 6 cores) with dynamic nogo dirty-cell bypass, model-aware slack corridors, and a certified narrow-first Stage-2 fast path (automatically widening with the incumbent upper bound if needed).
 
 ---
 
 ## Trade-Offs & Limitations (Honest Caveats)
 
-- **Sandboxed proof of concept**: Tested on 4 Central Europe `.rd5` tiles (`727 MiB`) on a single machine. Not yet hardened for internet-facing multi-tenant deployment (minimal stdlib TCP HTTP server without TLS, auth, or rate limiting).
-- **Higher warm memory footprint**: Caching decoded raw tiles + compiled per-profile CSR overlays trades RAM for speed (`~660 MiB` warm RSS vs Java's `~183 MiB` in the 32-route mixed-profile HTTP suite; `~1.28 GiB` when loading multiple MLD `.bfidx` files simultaneously). Idle RSS is much lower than Java (`13.3 MiB` vs `111.9 MiB`).
-- **Heuristic parity edge cases**: `SearchPolicy::Fast` targets `<= 0.5%` route-cost parity with `brouter-core`/Java. Across the 38-case suite, 37 cases pass (26 exact, 2 strictly better cost), with one known `+0.72%` difference on `profile_mtb` (`7.5 m` median geometry). Use `SearchPolicy::ExactCompat` (`--exact-compat` on the server) when strict legacy queue equivalence is required.
-- **Opt-in MLD trade-offs**: While MLD boosts cold speed (`7.20×` vs `5.86×` default), long car routes (up to `46.2×` vs `brouter-core`), and mixed HTTP throughput (`87 req/s`), it requires per-profile offline builds (schema v2, invalidated on segment/profile changes), uses more RAM, and can occasionally run slower than the default two-stage engine on wide corridors (e.g., `frankfurt_cologne` over HTTP). The default zero-preprocessing engine is recommended for general use.
+- **Sandboxed proof of concept**: Tested on 4 Central Europe `.rd5` tiles (`727 MiB`) on a single Linux machine. While the HTTP server supports HTTP/1.1 keep-alive, timeouts, request/body size limits, `/health`, custom profile uploads, and `.rd5` hot-reload, it is still a minimal stdlib TCP server without TLS, authentication, or per-IP rate limiting — place it behind a reverse proxy if exposing beyond localhost.
+- **Higher warm memory footprint**: Caching decoded raw tiles (default `96 MiB`) + compiled per-profile CSR overlays (default `256 MiB`) trades RAM for speed (`~688 MiB` warm RSS vs Java's `~190 MiB` in the 32-route mixed-profile HTTP suite; `~1.23 GiB` when 4 MLD `.bfidx` indexes are resident). Idle RSS is much lower than Java (`13.3 MiB` vs `105–113 MiB`), and cache budgets are tunable via `--raw-cache-mb`, `--overlay-cache-mb`, and `--max-indexes`.
+- **Heuristic parity**: `SearchPolicy::Fast` targets `<= 0.5%` route-cost parity with `brouter-core`/Java and currently achieves **0 diffs across all 38 `bench_suite` cases** (max `+0.41%`) and **0 cost diffs > 0.5% across all 32 Java HTTP routes** (max `+0.41%` default, `+0.20%` MLD). Use `SearchPolicy::ExactCompat` (`--exact-compat` on the server) when strict legacy queue equivalence is required.
+- **Opt-in MLD trade-offs**: MLD boosts warm speed (`18.70×` vs Java, up to `48.6×` vs `brouter-core` on 380 km car routes), cold speed (`7.33×` vs `brouter-core`), and mixed HTTP throughput (`87.5 req/s`), while adding ~12–19 s per-profile offline builds (schema v2, auto-invalidated on segment/profile changes) and ~120–150 MiB RAM per resident indexed profile.
 
 ---
 
@@ -139,15 +141,24 @@ cargo run --release --bin brouter_fast -- \
   --lonlats "8.6821,50.1109|8.6512,50.1155" \
   --format geojson --stats
 
-# Drop-in HTTP server compatible with BRouter's /brouter endpoint
+# Drop-in HTTP/1.1 server compatible with BRouter's /brouter and /brouter/profile endpoints
 cargo run --release --bin brouter_fast_server -- serve \
   --segments segments-full \
   --profiles fixtures/profiles2 \
   --bind 127.0.0.1:17777 \
-  --threads 4
+  --threads 4 \
+  --raw-cache-mb 96 \
+  --overlay-cache-mb 256 \
+  --max-indexes 6
 
-# Query it
+# Query a route
 curl "http://127.0.0.1:17777/brouter?lonlats=8.6821,50.1109|8.6512,50.1155&profile=trekking&format=geojson"
+
+# Upload a custom .brf profile (compatible with BRouter-Web)
+curl -X POST --data-binary @fixtures/profiles2/trekking.brf "http://127.0.0.1:17777/brouter/profile"
+
+# Check health & cache usage
+curl "http://127.0.0.1:17777/health"
 ```
 
 ### 4. Run the Benchmark Suite Against `brouter-core`
@@ -162,7 +173,7 @@ cargo run --release --bin bench_suite -- --runs 3 --skip-core --skip-cold
 
 ### 5. Optional Precomputed Indexes (`.bfidx`, Schema v2)
 
-Build ALT indexes (default) or experimental ALT+MLD indexes (`--mld true`) from the exact segments and profiles the server uses:
+Build ALT indexes (default) or ALT+MLD indexes (`--mld true`) from the exact segments and profiles the server uses:
 
 ```bash
 # Coarse ALT only (~3 MiB/profile, ~5-6 s build)
@@ -170,14 +181,14 @@ cargo run --release --bin brouter_fast_index -- \
   --segments segments-full --profiles-dir fixtures/profiles2 \
   --profiles trekking,fastbike,car-vario,mtb --out-dir indexes
 
-# ALT + experimental 3-level MLD (~26-38 MiB/profile, ~17-24 s build on 6 workers)
+# ALT + 3-level MLD (~24-40 MiB/profile, ~17-24 s build on 6 workers)
 cargo run --release --bin brouter_fast_index -- \
   --segments segments-full --profiles-dir fixtures/profiles2 \
   --profiles trekking,fastbike,car-vario,mtb --out-dir indexes \
   --alt true --mld true --workers 6
 ```
 
-Pass `--index-dir indexes` (or set `BROUTER_FAST_INDEX_DIR=indexes`) to `brouter_fast_server serve` or `bench_suite`. Indexes are automatically validated via CRC32 and segment/profile fingerprints; modified or custom profiles fall back seamlessly to the unindexed engine.
+Pass `--index-dir indexes` (or set `BROUTER_FAST_INDEX_DIR=indexes`) to `brouter_fast_server serve` or `bench_suite`. Indexes are loaded lazily on long non-alternative legs (`>= 24 km`), validated via CRC32 and segment/profile fingerprints, evicted via LRU (`--max-indexes`), and cleared automatically if `.rd5` files change on disk.
 
 ---
 

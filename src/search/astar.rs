@@ -17,9 +17,7 @@ use crate::profile::{CompiledFastProfile, EvalScratch};
 use crate::search::graph::QueryGraph;
 use crate::search::kernel_kin::{FastKinematicParams, advance_kin, build_kin_prepaths};
 use crate::search::kernel_std::advance_std;
-use crate::search::scratch::{
-    KinLabel, NO_HOLDER, NO_PARENT, PackNode, SearchScratch, StdLabel,
-};
+use crate::search::scratch::{KinLabel, NO_HOLDER, NO_PARENT, PackNode, SearchScratch, StdLabel};
 
 pub const MAX_NODES_ISLAND_CHECK: usize = 500;
 
@@ -43,8 +41,7 @@ pub struct GuidePath {
 
 impl GuidePath {
     pub fn build(steps: Vec<GuideStep>, total_cost: i32, _graph: &QueryGraph<'_>) -> Self {
-        let mut link_costs =
-            FxHashMap::with_capacity_and_hasher(steps.len(), Default::default());
+        let mut link_costs = FxHashMap::with_capacity_and_hasher(steps.len(), Default::default());
         for (idx, step) in steps.iter().enumerate() {
             link_costs.entry(step.dir_arc).or_insert((idx, step.cost));
         }
@@ -80,7 +77,11 @@ struct OutgoingArc {
     is_reverse: bool,
 }
 
-fn find_link_between(n1: PackNode, n2: PackNode, graph: &QueryGraph<'_>) -> SmallVec<[OutgoingArc; 4]> {
+fn find_link_between(
+    n1: PackNode,
+    n2: PackNode,
+    graph: &QueryGraph<'_>,
+) -> SmallVec<[OutgoingArc; 4]> {
     let mut out = SmallVec::new();
     let slot = n1.tile_slot();
     let tile = &graph.tiles[slot];
@@ -119,11 +120,7 @@ fn find_link_between(n1: PackNode, n2: PackNode, graph: &QueryGraph<'_>) -> Smal
     out
 }
 
-fn reconstruct_std_guide(
-    labels: &[StdLabel],
-    end_idx: usize,
-    graph: &QueryGraph<'_>,
-) -> GuidePath {
+fn reconstruct_std_guide(labels: &[StdLabel], end_idx: usize, graph: &QueryGraph<'_>) -> GuidePath {
     let mut steps = Vec::new();
     let mut cur = end_idx;
     let total_cost = labels[end_idx].cost;
@@ -178,11 +175,7 @@ fn splice_std_guide(
     GuidePath::build(steps, total_cost, graph)
 }
 
-fn reconstruct_kin_guide(
-    labels: &[KinLabel],
-    end_idx: usize,
-    graph: &QueryGraph<'_>,
-) -> GuidePath {
+fn reconstruct_kin_guide(labels: &[KinLabel], end_idx: usize, graph: &QueryGraph<'_>) -> GuidePath {
     let mut steps = Vec::new();
     let mut cur = end_idx;
     let total_cost = labels[end_idx].cost;
@@ -597,7 +590,8 @@ pub fn run_astar_std(
             if next_nid == source_node {
                 continue;
             }
-            let next_d_idx = (cur_base + (entry.edge_id << 1) + u32::from(entry.is_reverse())) as usize;
+            let next_d_idx =
+                (cur_base + (entry.edge_id << 1) + u32::from(entry.is_reverse())) as usize;
             if scratch.is_closed(next_d_idx) {
                 continue;
             }
@@ -686,9 +680,9 @@ pub fn run_astar_std(
                     continue;
                 }
 
-                let f_cost = best
-                    .cost
-                    .saturating_add((f64::from(best.airdistance) * air_distance_cost_factor) as i32);
+                let f_cost = best.cost.saturating_add(
+                    (f64::from(best.airdistance) * air_distance_cost_factor) as i32,
+                );
                 let idx = scratch.std_labels.len() as u32;
                 scratch.std_labels.push(best);
                 let prev_head = scratch.link_head(next_d_idx);
@@ -790,9 +784,9 @@ pub fn run_astar_std(
                         continue;
                     }
 
-                    let f_cost = best
-                        .cost
-                        .saturating_add((f64::from(best.airdistance) * air_distance_cost_factor) as i32);
+                    let f_cost = best.cost.saturating_add(
+                        (f64::from(best.airdistance) * air_distance_cost_factor) as i32,
+                    );
                     let idx = scratch.std_labels.len() as u32;
                     scratch.std_labels.push(best);
                     let prev_head = scratch.link_head(next_d_idx);
@@ -1041,7 +1035,8 @@ pub fn run_astar_kin(
             if next_nid == source_node {
                 continue;
             }
-            let next_d_idx = (cur_base + (entry.edge_id << 1) + u32::from(entry.is_reverse())) as usize;
+            let next_d_idx =
+                (cur_base + (entry.edge_id << 1) + u32::from(entry.is_reverse())) as usize;
             if scratch.is_closed(next_d_idx) {
                 continue;
             }
@@ -1131,9 +1126,9 @@ pub fn run_astar_kin(
                     continue;
                 }
 
-                let f_cost = best
-                    .cost
-                    .saturating_add((f64::from(best.airdistance) * air_distance_cost_factor) as i32);
+                let f_cost = best.cost.saturating_add(
+                    (f64::from(best.airdistance) * air_distance_cost_factor) as i32,
+                );
                 let idx = scratch.kin_labels.len() as u32;
                 scratch.kin_labels.push(best);
                 let prev_head = scratch.link_head(next_d_idx);
@@ -1236,9 +1231,9 @@ pub fn run_astar_kin(
                         continue;
                     }
 
-                    let f_cost = best
-                        .cost
-                        .saturating_add((f64::from(best.airdistance) * air_distance_cost_factor) as i32);
+                    let f_cost = best.cost.saturating_add(
+                        (f64::from(best.airdistance) * air_distance_cost_factor) as i32,
+                    );
                     let idx = scratch.kin_labels.len() as u32;
                     scratch.kin_labels.push(best);
                     let prev_head = scratch.link_head(next_d_idx);
